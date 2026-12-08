@@ -25,7 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	smithyendpoints "github.com/aws/smithy-go/endpoints"
-	"github.com/aws/smithy-go/middleware"
+	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/neicnordic/crypt4gh/streaming"
 )
@@ -73,10 +73,10 @@ func (*resolverV2) ResolveEndpoint(ctx context.Context, params s3.EndpointParame
 }
 
 // encodeBucket base64 encodes the bucket for all SD Apply requests
-var encodeBucket = middleware.InitializeMiddlewareFunc("encodeBucket", func(
-	ctx context.Context, in middleware.InitializeInput, next middleware.InitializeHandler,
+var encodeBucket = smithymiddleware.InitializeMiddlewareFunc("encodeBucket", func(
+	ctx context.Context, in smithymiddleware.InitializeInput, next smithymiddleware.InitializeHandler,
 ) (
-	out middleware.InitializeOutput, metadata middleware.Metadata, err error,
+	out smithymiddleware.InitializeOutput, metadata smithymiddleware.Metadata, err error,
 ) {
 	var bucket *string
 	switch v := in.Parameters.(type) {
@@ -97,10 +97,10 @@ var encodeBucket = middleware.InitializeMiddlewareFunc("encodeBucket", func(
 })
 
 // objectToQuery adds object name as a query parameter in certain requests
-var objectToQuery = middleware.SerializeMiddlewareFunc("objectToQuery", func(
-	ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler,
+var objectToQuery = smithymiddleware.SerializeMiddlewareFunc("objectToQuery", func(
+	ctx context.Context, in smithymiddleware.SerializeInput, next smithymiddleware.SerializeHandler,
 ) (
-	out middleware.SerializeOutput, metadata middleware.Metadata, err error,
+	out smithymiddleware.SerializeOutput, metadata smithymiddleware.Metadata, err error,
 ) {
 	var key string
 	switch v := in.Parameters.(type) {
@@ -135,10 +135,10 @@ var objectToQuery = middleware.SerializeMiddlewareFunc("objectToQuery", func(
 })
 
 // methodHeadToGet forces the request method to be GET if it was originally HEAD
-var methodHeadToGet = middleware.BuildMiddlewareFunc("methodHeadToGet", func(
-	ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
+var methodHeadToGet = smithymiddleware.BuildMiddlewareFunc("methodHeadToGet", func(
+	ctx context.Context, in smithymiddleware.BuildInput, next smithymiddleware.BuildHandler,
 ) (
-	out middleware.BuildOutput, metadata middleware.Metadata, err error,
+	out smithymiddleware.BuildOutput, metadata smithymiddleware.Metadata, err error,
 ) {
 	req := in.Request.(*smithyhttp.Request)
 	if req.Method == "HEAD" {
@@ -150,10 +150,10 @@ var methodHeadToGet = middleware.BuildMiddlewareFunc("methodHeadToGet", func(
 
 // customFinalize adds necessary headers to request so that the user can be authenticated
 // in KrakenD, and removes object from URL path if it is there.
-var customFinalize = middleware.FinalizeMiddlewareFunc("customFinalize", func(
-	ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler,
+var customFinalize = smithymiddleware.FinalizeMiddlewareFunc("customFinalize", func(
+	ctx context.Context, in smithymiddleware.FinalizeInput, next smithymiddleware.FinalizeHandler,
 ) (
-	out middleware.FinalizeOutput, metadata middleware.Metadata, err error,
+	out smithymiddleware.FinalizeOutput, metadata smithymiddleware.Metadata, err error,
 ) {
 	req := in.Request.(*smithyhttp.Request)
 
@@ -201,19 +201,19 @@ var initialiseS3Client = func() error {
 		return fmt.Errorf("failed to load S3 config: %w", err)
 	}
 
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Initialize.Add(encodeBucket, middleware.After)
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *smithymiddleware.Stack) error {
+		return stack.Initialize.Add(encodeBucket, smithymiddleware.After)
 	})
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Serialize.Add(objectToQuery, middleware.After)
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *smithymiddleware.Stack) error {
+		return stack.Serialize.Add(objectToQuery, smithymiddleware.After)
 	})
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Build.Add(methodHeadToGet, middleware.After)
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *smithymiddleware.Stack) error {
+		return stack.Build.Add(methodHeadToGet, smithymiddleware.After)
 	})
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
-		return stack.Finalize.Add(customFinalize, middleware.After)
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *smithymiddleware.Stack) error {
+		return stack.Finalize.Add(customFinalize, smithymiddleware.After)
 	})
-	cfg.APIOptions = append(cfg.APIOptions, func(stack *middleware.Stack) error {
+	cfg.APIOptions = append(cfg.APIOptions, func(stack *smithymiddleware.Stack) error {
 		_, _ = stack.Finalize.Remove("addInputChecksumTrailer")
 
 		return smithyhttp.AddContentChecksumMiddleware(stack)
@@ -261,8 +261,7 @@ var BucketExists = func(rep Repo, bucket string) (bool, error) {
 		Bucket: aws.String(bucket),
 	})
 	if err != nil {
-		var re *smithyhttp.ResponseError
-		if errors.As(err, &re) {
+		if re, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
 			if re.HTTPStatusCode() == 404 {
 				return false, nil
 			} else if re.HTTPStatusCode() == 403 {
@@ -288,8 +287,7 @@ var CreateBucket = func(rep Repo, bucket string) error {
 		Bucket: aws.String(bucket),
 	})
 	if err != nil {
-		var re *smithyhttp.ResponseError
-		if errors.As(err, &re) {
+		if re, ok := errors.AsType[*smithyhttp.ResponseError](err); ok {
 			err = re.Err
 		}
 

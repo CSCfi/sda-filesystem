@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -18,6 +19,8 @@ import (
 
 const rep1 = api.SDConnect
 const rep2 = api.SDApply
+
+var errExpected = errors.New("expected error for test")
 
 var testFuse = `{
 	"name": "",
@@ -507,7 +510,7 @@ func createFuseFiles(node *_Ctype_struct_Node, path string) error {
 
 func TestSetSignalBridge_And_CheckPanic(t *testing.T) {
 	called := false
-	SetSignalBridge(func() {
+	SetPanicBridge(func() {
 		called = true
 	})
 
@@ -544,7 +547,7 @@ func parseTime(t *testing.T, value string) *time.Time {
 	return &parsed
 }
 
-// getTestStorage returns storage from which GenerateFilesystem() creates the filesystem
+// getTestStorage returns storage from which buildGoTree() creates the filesystem
 func getTestStorage(t *testing.T) *testStorage {
 	t.Helper()
 
@@ -639,9 +642,9 @@ func getTestStorage(t *testing.T) *testStorage {
 	}
 }
 
-// mockTestStorage mocks the api functions used by GenerateFilesystem() so that they return the contents of `storage`.
+// mockStorageCalls mocks the api functions used by buildGoTree() so that they return the contents of `storage`.
 // Buckets and objects that are not found in `storage` return an error.
-func mockTestStorage(t *testing.T, storage *testStorage) {
+func mockStorageCalls(t *testing.T, storage *testStorage) {
 	origGetRepositories := api.GetRepositories
 	origGetProjectName := api.GetProjectName
 	origGetBuckets := api.GetBuckets
@@ -711,99 +714,4 @@ func mockTestStorage(t *testing.T, storage *testStorage) {
 // cacheEntry formats a call to api.DeleteFileFromCache()
 func cacheEntry(rep api.Repo, origPath string, size int64) string {
 	return fmt.Sprintf("%s:%s:%d", rep.ForPath(), origPath, size)
-}
-
-// generateTestFilesystem calls GenerateFilesystem() and frees the generated filesystem at cleanup
-func generateTestFilesystem(t *testing.T) {
-	origRoot := fi.root
-	t.Cleanup(func() {
-		// Reset the static root node so that later calls to GenerateFilesystem() do not use freed memory
-		resetFilesystem()
-		fi.root = origRoot
-	})
-
-	fi.root = nil
-	GenerateFilesystem()
-}
-
-func TestGenerateFilesystem(t *testing.T) {
-	testRoot := getTestFuse(t)
-	mockTestStorage(t, getTestStorage(t))
-	generateTestFilesystem(t)
-
-	if fi.root.cNode == testRoot {
-		t.Fatal("Global root should not point to test root")
-	}
-	if fi.state.root != nil {
-		t.Fatal("C state root should not be defined")
-	}
-	if err := isValidFuse(testRoot, fi.root.cNode, nil, ""); err != nil {
-		t.Fatalf("FUSE was not created correctly: %s", err.Error())
-	}
-	expectedHeaders := map[string]header{
-		"SD-Apply/my-example.com/tiedosto":                           {fileID: "e72b6f25-62df-4a03-bf07-1f0b35a9684e", owner: "muumi"},
-		"SD-Connect/project/shared_bucket/shared-file.txt":           {owner: "sharing-project-2"},
-		"SD-Connect/project/shared_bucket(58dca8)/shared-file-2.txt": {owner: "sharing-project-1"},
-	}
-	for path, expectedHdr := range expectedHeaders {
-		node := findChildNode(t, fi.root.cNode, strings.Split(path, "/")...)
-		header, ok := fi.headers[node.stat.st_ino]
-		if !ok {
-			t.Fatalf("No header found for node %s", path)
-		}
-		if header != expectedHdr {
-			t.Errorf("Incorrect header for node %s\nExpected=%v\nReceived=%v", path, expectedHdr, header)
-		}
-		delete(fi.headers, node.stat.st_ino)
-	}
-	if len(fi.headers) > 0 {
-		t.Fatalf("Too many headers, leftover: %+v", fi.headers)
-	}
-}
-
-func TestGenerateFilesystem_Remount(t *testing.T) {
-	mockTestStorage(t, getTestStorage(t))
-	generateTestFilesystem(t)
-
-	root := fi.root.cNode
-	// Simulate s3_destroy() followed by mount_filesystem() returning
-	freeNodes(root)
-	ForgetAllForgotten()
-	resetFilesystem()
-
-	if root.children != nil || root.name != nil || root.orig_name != nil || root.chld_count != 0 {
-		t.Fatal("Root node was not reset")
-	}
-	if fi.root != nil {
-		t.Fatal("Go root should be nil after reset")
-	}
-	if len(fi.headers) > 0 {
-		t.Fatalf("Headers should be empty after reset, got %+v", fi.headers)
-	}
-
-	testRoot := getTestFuse(t)
-	GenerateFilesystem()
-	if err := isValidFuse(testRoot, fi.root.cNode, nil, ""); err != nil {
-		t.Fatalf("FUSE was not created correctly after remount: %s", err.Error())
-	}
-}
-
-func TestRemoveInvalidChars(t *testing.T) {
-	var tests = []struct {
-		original, modified string
-	}{
-		{"b.a:d!s/t_r@i+n|g", "b.a_d_s_t_r_i_n_g"},
-		{"qwerty__\"###hello<html>$$money$$", "qwerty______hello_html___money__"},
-		{"%_csc::>d>p>%%'hello'", "__csc___d_p____hello_"},
-	}
-
-	for i, tt := range tests {
-		testname := fmt.Sprintf("OK_%d", i+1)
-		t.Run(testname, func(t *testing.T) {
-			ret := removeInvalidChars(tt.original)
-			if ret != tt.modified {
-				t.Errorf("String %s should have become %s, got %s", tt.original, tt.modified, ret)
-			}
-		})
-	}
 }

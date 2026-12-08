@@ -46,7 +46,8 @@ func NewApp(ph *ProjectHandler, lh *LogHandler) *App {
 // so we can call the runtime methods
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	filesystem.SetSignalBridge(a.Panic)
+	filesystem.SetPanicBridge(a.Panic)
+	filesystem.SetBucketsBridge(a.emitBuckets)
 }
 
 func (a *App) beforeClose(_ context.Context) (prevent bool) {
@@ -223,24 +224,20 @@ func (a *App) InitFuse() {
 
 	a.preventQuit.Store(true)
 	go func() {
-		var wait = make(chan any)
+		var wait = make(chan struct{})
 		go func() {
 			<-wait // Wait for fuse to be ready
 			a.mounted.Store(true)
 
-			var notify = make(chan any, 1)
-			go filesystem.WaitForUpdateSignal(notify)
+			var notify = make(chan struct{}, 1)
+			go filesystem.WaitForUpdate(notify)
 			go func() {
-				for {
-					<-notify
+				for range notify { // Closed by WaitForUpdate() at unmount
 					wailsruntime.EventsEmit(a.ctx, "update")
 				}
 			}()
 			go func() {
-				buckets := filesystem.GetNodeChildren(api.SDConnect.ForPath() + "/" + api.GetProjectName())
-				if len(buckets) > 0 {
-					wailsruntime.EventsEmit(a.ctx, "setBuckets", buckets)
-				}
+				filesystem.ReportBuckets() // Calls a.emitBuckets() unless already unmounted
 				wailsruntime.EventsEmit(a.ctx, "fuseReady")
 			}()
 		}()
@@ -307,14 +304,16 @@ func (a *App) UpdateFuse() {
 
 	a.ph.DeleteProjects()
 	filesystem.UpdateFilesystem()
+	time.Sleep(time.Second) // So that progressbar animation is detectable
+	wailsruntime.EventsEmit(a.ctx, "fuseReady")
+}
 
-	buckets := filesystem.GetNodeChildren(api.SDConnect.ForPath() + "/" + api.GetProjectName())
+// emitBuckets sends the user's SD Connect buckets in the filesystem to the export page.
+// Called by the filesystem through the buckets bridge, see filesystem.SetBucketsBridge().
+func (a *App) emitBuckets(buckets []string) {
 	if len(buckets) > 0 {
 		wailsruntime.EventsEmit(a.ctx, "setBuckets", buckets)
 	}
-
-	time.Sleep(time.Second) // So that progressbar animation is detectable
-	wailsruntime.EventsEmit(a.ctx, "fuseReady")
 }
 
 func (a *App) SelectFiles() ([]string, error) {

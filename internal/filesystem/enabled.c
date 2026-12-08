@@ -59,6 +59,15 @@ static void fill_attr(const struct fuse_ctx *ctx, struct stat *stbuf, const node
 #endif
 }
 
+// attr_timeout returns how long the kernel may cache the attributes of `node`.
+// Attributes of files whose header has not been checked are not cached, since their size changes
+// from the encrypted size to the decrypted size when they are opened. Attributes of directories are
+// not cached either, since their size and timestamp change whenever their descendants change,
+// e.g. when a file is opened for the first time, or when exported objects are added.
+static double attr_timeout(const node_t *node) {
+    return (node->offset < 0 || S_ISDIR(node->stat.st_mode)) ? 0.0 : FUSE_TIMEOUT;
+}
+
 static void s3_init(void *userdata, struct fuse_conn_info *conn) {
 #if defined(__linux__)
     conn->max_read      = MAX_READ;
@@ -70,13 +79,18 @@ static void s3_init(void *userdata, struct fuse_conn_info *conn) {
 #ifdef FUSE_CONN_FLAG_SINGLE_ISSUER
     fuse_set_conn_flag(conn, FUSE_CONN_FLAG_SINGLE_ISSUER);
 #endif
+
+    fs_state_t *state = (fs_state_t *) userdata;
+    pthread_rwlock_wrlock(&state->lock);
+    InitFilesystem();
+    pthread_rwlock_unlock(&state->lock);
 }
 
 static void s3_destroy(void *userdata) {
     fs_state_t *state = (fs_state_t *) userdata;
+    StopMountedWork(); // Without the lock, since work in progress needs it to finish
     pthread_rwlock_wrlock(&state->lock);
-    free_nodes(state->root);
-    ForgetAllForgotten();
+    DestroyFilesystem();
     pthread_rwlock_unlock(&state->lock);
 }
 
@@ -103,12 +117,13 @@ static void s3_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
 
         return;
     }
-    child->lookups++;
+    // Atomic since concurrent lookups only hold the read lock. s3_forget() holds the write lock.
+    __atomic_fetch_add(&child->lookups, 1, __ATOMIC_RELAXED);
 
     struct fuse_entry_param e = {0};
     e.ino           = child->stat.st_ino;
     e.entry_timeout = child->offset < 0 ? 0.0 : FUSE_TIMEOUT;
-    e.attr_timeout  = child->offset < 0 ? 0.0 : FUSE_TIMEOUT;
+    e.attr_timeout  = attr_timeout(child);
     fill_attr(fuse_req_ctx(req), &e.attr, child);
     pthread_rwlock_unlock(&state->lock);
     fuse_reply_entry(req, &e);
@@ -146,9 +161,9 @@ static void s3_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi
 
     struct stat stbuf = {0};
     fill_attr(fuse_req_ctx(req), &stbuf, node);
-    int64_t offset = node->offset;
+    double timeout = attr_timeout(node);
     pthread_rwlock_unlock(&state->lock);
-    fuse_reply_attr(req, &stbuf, offset < 0 ? 0.0 : FUSE_TIMEOUT);
+    fuse_reply_attr(req, &stbuf, timeout);
 }
 
 static void s3_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
@@ -426,14 +441,7 @@ int mount_filesystem(fs_state_t *state, const char *mount, int debug) {
     if (!se)
         errx(EXIT_FAILURE, "ERROR: Session creation failed");
 
-    if (fuse_set_signal_handlers(se) != 0) {
-        fuse_session_destroy(se);
-
-        errx(EXIT_FAILURE, "ERROR: Set signal handlers failed");
-    }
-
     if (fuse_session_mount(se, mount) != 0) {
-        fuse_remove_signal_handlers(se);
         fuse_session_destroy(se);
 
         errx(EXIT_FAILURE, "ERROR: Mounting failed");
@@ -444,21 +452,23 @@ int mount_filesystem(fs_state_t *state, const char *mount, int debug) {
     int res = fuse_session_loop(se);
 
     fuse_session_unmount(se);
-    fuse_remove_signal_handlers(se);
     fuse_session_destroy(se);
     pthread_rwlock_destroy(&state->lock);
 
     return res;
 }
 
-// invalidate_node is called when a node's cache needs to be invalidated
-int invalidate_node(fs_state_t *state, node_t *node) {
-    return fuse_lowlevel_notify_inval_inode(state->se, node->stat.st_ino, 0, 0);
+// invalidate_inode is called when the kernel's cache of inode `ino` needs to be invalidated.
+// Takes the inode instead of the node, since it is called without the lock and the node may have been freed.
+// Must not be called while holding the lock, since the kernel may respond with requests that need it.
+int invalidate_inode(fs_state_t *state, ino_t ino) {
+    return fuse_lowlevel_notify_inval_inode(state->se, ino, 0, 0);
 }
 
-// delete_node is called when kernel needs to be informed that the node no longer exists
-int delete_node(fs_state_t *state, node_t *node) {
-    return fuse_lowlevel_notify_delete(state->se, node->parent->stat.st_ino, node->stat.st_ino, node->name, strlen(node->name));
+// delete_entry is called when the kernel needs to be informed that entry `name` with inode `ino`
+// no longer exists in directory `parent`. Like invalidate_inode(), it does not touch any nodes.
+int delete_entry(fs_state_t *state, ino_t parent, ino_t ino, const char *name) {
+    return fuse_lowlevel_notify_delete(state->se, parent, ino, name, strlen(name));
 }
 
 #endif
