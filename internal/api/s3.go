@@ -48,6 +48,7 @@ type Metadata struct {
 	ID           string // Relevant only for SD Apply
 	Size         int64
 	LastModified *time.Time
+	ETag         string // Changes when the object is overwritten with different contents. Empty if storage does not report it.
 }
 
 type resolverV2 struct{}
@@ -344,7 +345,7 @@ var GetBuckets = func(rep Repo) ([]Metadata, error) {
 			sharedMap[service] = append(sharedMap[service], *buckets[i].Name)
 		} else {
 			// Size and modification time of bucket will be calculated later based on the objects it contains
-			meta = append(meta, Metadata{*buckets[i].Name, "", "", 0, nil})
+			meta = append(meta, Metadata{Name: *buckets[i].Name})
 		}
 	}
 
@@ -370,7 +371,7 @@ var GetBuckets = func(rep Repo) ([]Metadata, error) {
 		meta = slices.Grow(meta, len(sharedMap[owner]))
 
 		for _, sharedBucket := range sharedMap[owner] {
-			meta = append(meta, Metadata{sharedBucket, owner, "", 0, nil})
+			meta = append(meta, Metadata{Name: sharedBucket, Owner: owner})
 		}
 	}
 
@@ -440,7 +441,12 @@ func getObjects(ctx context.Context, params *s3.ListObjectsV2Input, rep Repo) ([
 
 	meta := make([]Metadata, len(objects))
 	for i := range meta {
-		meta[i] = Metadata{*objects[i].Key, "", "", *objects[i].Size, objects[i].LastModified}
+		meta[i] = Metadata{
+			Name:         *objects[i].Key,
+			Size:         *objects[i].Size,
+			LastModified: objects[i].LastModified,
+			ETag:         aws.ToString(objects[i].ETag),
+		}
 
 		if rep == SDApply && objects[i].Owner != nil {
 			// The file ID from the database is sent as the Owner ID.

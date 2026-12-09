@@ -919,12 +919,16 @@ func TestUpdateObjects_NotifiesKnownNodes(t *testing.T) {
 func TestUpdateObjects_SameSecondOverwrite(t *testing.T) {
 	bucketPath := rep1.ForPath() + "/project/bucket_3"
 	var tests = []struct {
-		testname string
-		sizeDiff int64
-		changed  bool
+		testname         string
+		sizeDiff         int64
+		oldETag, newETag string
+		changed          bool
 	}{
-		{"OK_SIZE_CHANGED", 10, true},
-		{"OK_SAME_SIZE", 0, false},
+		{"OK_ETAG_CHANGED", 0, `"old"`, `"new"`, true},
+		{"OK_SIZE_CHANGED_NO_ETAG", 10, "", "", true},
+		{"OK_SIZE_CHANGED_SAME_ETAG", 10, `"manifest"`, `"manifest"`, true},
+		{"OK_UNCHANGED", 0, `"same"`, `"same"`, false},
+		{"OK_UNCHANGED_NO_ETAG", 0, "", "", false},
 	}
 
 	for _, tt := range tests {
@@ -937,12 +941,13 @@ func TestUpdateObjects_SameSecondOverwrite(t *testing.T) {
 			testi := testiGo.cNode
 			modified := time.Unix(int64(testi.last_modified.tv_sec), 0)
 			newSize := testiGo.meta.Size + tt.sizeDiff
+			testiGo.meta.ETag = tt.oldETag
 
 			// Pretend CheckHeaderExistence() has been called, so the node has the decrypted size
 			testi.stat.st_size = 100
 			testi.offset = 5
 
-			addObjects("bucket_3", []api.Metadata{{Name: "testi", Size: newSize, LastModified: &modified}})
+			addObjects("bucket_3", []api.Metadata{{Name: "testi", Size: newSize, LastModified: &modified, ETag: tt.newETag}})
 			assertLockReleased(t)
 
 			if !tt.changed {

@@ -84,7 +84,7 @@ type goNode struct {
 	children map[string]*goNode
 	cNode    *C.node_t // Helps keep track of pointers in C during filesystem updates
 	rootPtr  *goNode   // So that we can keep track which nodes are persistent across updates.
-	modified bool      // Set by reuseNode() when the size or timestamp of a file in storage has changed, cleared in goNodesToC()
+	modified bool      // Set by reuseNode() when a file has changed in storage, cleared in goNodesToC()
 }
 
 // reset allows work to run again for a new mount. Each mount gets its own channel, so goroutines

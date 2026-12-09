@@ -351,7 +351,8 @@ func reuseNode(node *goNode, meta api.Metadata, isDir bool) bool {
 		return false
 	}
 
-	if !isDir && (node.meta.Size != meta.Size || node.meta.LastModified.Unix() != meta.LastModified.Unix()) {
+	if !isDir && (node.meta.ETag != meta.ETag || node.meta.Size != meta.Size ||
+		node.meta.LastModified.Unix() != meta.LastModified.Unix()) {
 		node.modified = true
 	}
 	node.meta = meta
