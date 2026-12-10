@@ -177,6 +177,8 @@ In an SD Desktop VM, the user will only be able to upload files with either the 
 
 The file that is being uploaded is assumed to be unencrypted; the program encrypts it with public keys that it fetches via KrakenD.
 
+Exported objects, both in the CLI and in the GUI, are automatically sent to the filesystem via a unix socket located under `XDG_RUNTIME_DIR`. Thus, the filesystem does not need to be separately updated.
+
 </details>
 
 

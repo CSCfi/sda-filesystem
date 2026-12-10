@@ -1066,7 +1066,7 @@ func TestUpload_Notify(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.testname, func(t *testing.T) {
 			// Failing uploads wait until the other uploads have started, since Upload() skips uploads
-			// that start after the context has been cancelled. All uploads run at once, as numRoutines >= 3.
+			// that start after the context has been cancelled.
 			var started sync.WaitGroup
 			started.Add(3 - len(tt.failing))
 			UploadObject = func(ctx context.Context, _, object, _ string, _ map[string]string) error {

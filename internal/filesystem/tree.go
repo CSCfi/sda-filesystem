@@ -17,6 +17,13 @@ import (
 const numRoutines = 4
 const segmentsSuffix = "_segments"
 
+// bucketInfo is a packet of information sent through a channel to createObjects()
+type bucketInfo struct {
+	path       string
+	bucketNode *goNode
+	segmented  bool
+}
+
 // buildGoTree gets the metadata from S3 and builds a tree in Go to represent the filesystem structure.
 // Existing Go nodes are reused. No C memory is allocated, so this can be called before the filesystem is mounted.
 func buildGoTree() {

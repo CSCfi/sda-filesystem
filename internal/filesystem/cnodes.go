@@ -9,63 +9,9 @@ enum { ptr_size = sizeof(void*) };
 import "C"
 
 import (
-	"path/filepath"
-	"slices"
 	"syscall"
 	"unsafe"
-
-	"sda-filesystem/internal/api"
-	"sda-filesystem/internal/logs"
 )
-
-// kernelNote is a notification telling the kernel that a node has changed (invalidation) or no longer exists (deletion).
-// Notifications are queued in fi.notes while the write lock is held, and sent with sendNotifications() after it
-// has been released, since the kernel may respond to them with requests that need the lock, e.g. FORGET.
-// They contain no node pointers, since FORGET may free the node before they are sent.
-type kernelNote struct {
-	ino    C.ino_t
-	parent C.ino_t // Only for deletions
-	name   string  // Only for deletions
-	path   string  // Only for logging
-	delete bool
-}
-
-// nodePath is the path to a node as the names and the original names of the nodes from the root to it,
-// with the root's empty name first. It is extended with child() while walking down the tree. Children share
-// the arrays of their parent's path, so a nodePath must not be kept after the walk has moved on to a sibling.
-type nodePath struct {
-	names     []string
-	origNames []string
-}
-
-// rootPath returns the path to the root node
-func rootPath() nodePath {
-	return nodePath{names: []string{""}, origNames: []string{""}}
-}
-
-// child returns the path to the child of this path's node with the name `name` and the original name `origName`.
-// Siblings overwrite each other's names in the shared arrays, see nodePath.
-func (p nodePath) child(name, origName string) nodePath {
-	return nodePath{names: append(p.names, name), origNames: append(p.origNames, origName)}
-}
-
-// String returns the path joined with the OS path separator, as used in logs
-func (p nodePath) String() string {
-	return filepath.Join(p.names...)
-}
-
-// pathOf returns the path to `node` by walking up the tree
-func getNodePath(node *C.node_t) nodePath {
-	p := nodePath{}
-	for prnt := node; prnt != nil; prnt = prnt.parent {
-		p.names = append(p.names, toGoStr(prnt.name))
-		p.origNames = append(p.origNames, toGoStr(prnt.orig_name))
-	}
-	slices.Reverse(p.names)
-	slices.Reverse(p.origNames)
-
-	return p
-}
 
 // goNodesToC sets up the field `cNode` under `node`. The fuse operations
 // have a C pointer to the root so when we initialize the `cNode` field here,
@@ -173,10 +119,11 @@ func goNodesToC(node *goNode, path nodePath) {
 
 // collectForgotten is called when a node and all its children need to be removed from kernel cache.
 // It assigns offset as -2 so that any possible lookup() calls dismiss these nodes outright.
-// A node the kernel knows is kept in fi.forgotten until the kernel forgets it, see ForgetNode().
+// A node the kernel knows is kept in fi.forgotten until ForgetNode() is called for it.
 // A node the kernel does not know is freed right away, since no FORGET will come for it.
 // `prntPath` is the path to the node's parent.
-// The write lock must be held, so that lookups cannot change while this runs.
+// The write lock must be held: lookups increase `lookups` while holding only the read lock,
+// so the write lock ensures that no lookup can make the kernel know a node after it has been freed here.
 func collectForgotten(node *C.node_t, prntPath nodePath) {
 	path := prntPath.child(toGoStr(node.name), toGoStr(node.orig_name))
 
@@ -247,74 +194,6 @@ func searchNode(path string) *C.node_t {
 	return C.search_node(fi.root.cNode, cpath) //nolint:nlreturn
 }
 
-// knownToKernel returns true if the kernel may have cached `node`, i.e. it has looked up the node and not yet
-// forgotten it. Nodes the kernel does not know need no notifications, since the kernel asks for their current
-// state when it next needs them. The root is never looked up, but the kernel always knows it.
-// The write lock must be held, since lookups change while only the read lock is held.
-func knownToKernel(node *C.node_t) bool {
-	return node.stat.st_ino == 1 || node.lookups > 0
-}
-
-// newKernelNote creates a notification about `node`, whose path is `path`, see kernelNote.
-// If the node is an SD Connect file, its contents are also removed from our cache right away. Doing this while holding
-// the lock ensures that no read sees the node's new size with old cached contents. The write lock must be held.
-func newKernelNote(node *C.node_t, path nodePath, toDelete bool) kernelNote {
-	if node.children == nil && api.Repo(path.origNames[1]) == api.SDConnect {
-		api.DeleteFileFromCache(api.SDConnect, path.origNames, int64(node.stat.st_size))
-	}
-
-	note := kernelNote{ino: node.stat.st_ino, path: path.String(), delete: toDelete}
-	if toDelete {
-		note.parent = node.parent.stat.st_ino
-		note.name = toGoStr(node.name)
-	}
-
-	return note
-}
-
-// takeNotifications empties the queue of notifications and returns its contents. The write lock must be held.
-func takeNotifications() []kernelNote {
-	notes := fi.notes
-	fi.notes = nil
-
-	return notes
-}
-
-// sendNotifications sends the notifications taken with takeNotifications() to the kernel.
-// Must be called without the lock, but before the session is destroyed, i.e. within fi.guard.whileMounted().
-// A node may have been freed after the notification was queued, in which case the kernel
-// no longer knows its inode and ignores the notification.
-func sendNotifications(notes []kernelNote) {
-	for _, note := range notes {
-		operation := "invalidate"
-		if note.delete {
-			operation = "delete"
-		}
-		switch errno := notifyKernel(note); errno {
-		case 0:
-		case syscall.ENOENT:
-			// The kernel forgot the node after the notification was queued, so it has nothing cached to update
-			logs.Debugf("Kernel did not need to %s node %s since it no longer knows it", operation, note.path)
-		default:
-			logs.Warningf("Kernel was not able to %s node %s: %v", operation, note.path, errno)
-		}
-	}
-}
-
-// notifyKernel sends `note` to the kernel. Returns the error from the kernel, or 0 on success.
-var notifyKernel = func(note kernelNote) syscall.Errno {
-	var ret C.int
-	if note.delete {
-		name := C.CString(note.name)
-		ret = C.delete_entry(&fi.state, note.parent, note.ino, name) //nolint:gocritic,nlreturn
-		C.free(unsafe.Pointer(name))
-	} else {
-		ret = C.invalidate_inode(&fi.state, note.ino) //nolint:gocritic,nlreturn
-	}
-
-	return syscall.Errno(-ret)
-}
-
 func updateParentSizes(node *C.node_t, oldSize C.off_t) {
 	diff := node.stat.st_size - oldSize
 	for prnt := node.parent; prnt != nil; prnt = prnt.parent {
@@ -322,9 +201,27 @@ func updateParentSizes(node *C.node_t, oldSize C.off_t) {
 	}
 }
 
+// appendChild adds `child` to the children of `prnt` in C without visiting the other children
+func appendChild(prnt, child *C.node_t) {
+	count := prnt.chld_count + 1
+	children := allocateNodeList(count)
+	childSlice := unsafe.Slice(children, count)
+	copy(childSlice, unsafe.Slice(prnt.children, prnt.chld_count))
+	childSlice[count-1] = child
+
+	C.free(unsafe.Pointer(prnt.children))
+	prnt.children = children
+	prnt.chld_count = count
+	prnt.stat.st_nlink++
+	child.parent = prnt
+
+	// Making sure sorting and searching use the same comparison function (the one in C)
+	C.sort_node_children(prnt)
+}
+
 // GetNodeChildren returns the children of node at the end of `path`.
 func GetNodeChildren(path string) []string {
-	// The tree may be modified concurrently by updateObjects() or UpdateFilesystem()
+	// The tree may be modified concurrently by updateObjectsAfterExport() or UpdateFilesystem()
 	defer rLockState()()
 
 	node := searchNode(path)

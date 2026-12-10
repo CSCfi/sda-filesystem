@@ -1,11 +1,5 @@
 package filesystem
 
-/*
-#include "helpers.h"
-#include "enabled.h"
-*/
-import "C"
-
 import (
 	"os"
 	"os/signal"
@@ -13,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"sda-filesystem/internal/api"
 	"sda-filesystem/internal/logs"
@@ -147,14 +140,14 @@ func updateFilesystem() {
 }
 
 // startExportListener starts listening to update requests from exports. The objects of each request
-// are added to the filesystem with updateObjects(). Requests without a bucket or objects are ignored,
+// are added to the filesystem with updateObjectsAfterExport(). Requests without a bucket or objects are ignored,
 // as are requests received after the filesystem has been unmounted. The listener is stopped in StopMountedWork().
 func startExportListener() error {
 	stop, err := notify.Listen(func(req notify.Request) {
 		if req.Bucket == "" || len(req.Objects) == 0 {
 			return
 		}
-		fi.guard.whileMounted(func() { updateObjects(req.Bucket, req.Objects) })
+		fi.guard.whileMounted(func() { updateObjectsAfterExport(req.Bucket, req.Objects) })
 	})
 	if err != nil {
 		return err
@@ -165,10 +158,10 @@ func startExportListener() error {
 	return nil
 }
 
-// updateObjects adds the objects `objects` uploaded to SD Connect bucket `bucket` into the filesystem,
+// updateObjectsAfterExport adds the objects `objects` uploaded to SD Connect bucket `bucket` into the filesystem,
 // or updates them if they already exist. The rest of the filesystem is not touched. If the bucket is not
 // yet in the filesystem, it is added. Does nothing if SD Connect is not part of the filesystem.
-var updateObjects = func(bucket string, objects []string) {
+var updateObjectsAfterExport = func(bucket string, objects []string) {
 	meta, err := getExportedObjects(bucket, objects)
 	if err != nil {
 		logs.Errorf("Cannot update filesystem with new exports: %w", err)
@@ -308,22 +301,4 @@ func findSDConnectProject() (*goNode, string) {
 	}
 
 	return projectNode, "/" + api.SDConnect.ForPath() + "/" + project
-}
-
-// appendChild adds `child` to the children of `prnt` in C without visiting the other children
-func appendChild(prnt, child *C.node_t) {
-	count := prnt.chld_count + 1
-	children := allocateNodeList(count)
-	childSlice := unsafe.Slice(children, count)
-	copy(childSlice, unsafe.Slice(prnt.children, prnt.chld_count))
-	childSlice[count-1] = child
-
-	C.free(unsafe.Pointer(prnt.children))
-	prnt.children = children
-	prnt.chld_count = count
-	prnt.stat.st_nlink++
-	child.parent = prnt
-
-	// Making sure sorting and searching use the same comparison function (the one in C)
-	C.sort_node_children(prnt)
 }

@@ -117,7 +117,8 @@ static void s3_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
 
         return;
     }
-    // Atomic since concurrent lookups only hold the read lock. s3_forget() holds the write lock.
+    // Atomic since lookups hold only the read lock, so they could run concurrently with a multi-threaded session loop.
+    // Other accesses to lookups, e.g. in s3_forget(), hold the write lock.
     __atomic_fetch_add(&child->lookups, 1, __ATOMIC_RELAXED);
 
     struct fuse_entry_param e = {0};

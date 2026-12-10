@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -26,6 +27,11 @@ func TestMain(m *testing.M) {
 
 // runtimeRoot is a temporary directory under which tests may create the runtime directory of the user
 var runtimeRoot string
+
+// userRuntime returns the path that XDG_RUNTIME_DIR points to in tests
+func userRuntime() string {
+	return filepath.Join(runtimeRoot, strconv.Itoa(os.Getuid()))
+}
 
 // setBackupDir points backupDir to a temporary directory for the duration of the test and returns the socket directory.
 // XDG_RUNTIME_DIR is pointed to userRuntime(), which does not exist unless the test creates it, so backupDir is used.
@@ -55,9 +61,51 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
-// userRuntime returns the path that XDG_RUNTIME_DIR points to in tests
-func userRuntime() string {
-	return filepath.Join(runtimeRoot, strconv.Itoa(os.Getuid()))
+// receive returns the next request from `ch`, failing the test if none arrives in time
+func receive(t *testing.T, ch <-chan Request) Request {
+	t.Helper()
+
+	select {
+	case req := <-ch:
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatal("Request was not handled")
+	}
+
+	return Request{}
+}
+
+// listenTest calls Listen() and returns a channel which receives the requests `handle` is called with
+func listenTest(t *testing.T) (<-chan Request, func()) {
+	t.Helper()
+
+	ch := make(chan Request, 10)
+	stop, err := Listen(func(req Request) { ch <- req })
+	if err != nil {
+		t.Fatalf("Listen() returned unexpected error: %s", err.Error())
+	}
+	t.Cleanup(stop)
+
+	return ch, stop
+}
+
+// waitForAccepted sends a request and waits until it has been handled. Connections are accepted in order,
+// so the handlers of all connections made before this have been started once it returns.
+// Returns the other requests that were handled while waiting.
+func waitForAccepted(t *testing.T, ch <-chan Request) []Request {
+	t.Helper()
+
+	if err := Send(Request{Bucket: "accepted", Objects: []string{"file"}}); err != nil {
+		t.Fatalf("Send() returned unexpected error: %s", err.Error())
+	}
+	others := []Request{}
+	for {
+		req := receive(t, ch)
+		if req.Bucket == "accepted" {
+			return others
+		}
+		others = append(others, req)
+	}
 }
 
 func TestDir_RuntimeDir(t *testing.T) {
@@ -337,38 +385,6 @@ func TestSend_NoSockets(t *testing.T) {
 	}
 }
 
-// handled contains the request the `handle` function given to Listen() was called with
-type handled struct {
-	req Request
-}
-
-// listenTest calls Listen() and returns a channel which receives the arguments `handle` is called with
-func listenTest(t *testing.T) (<-chan handled, func()) {
-	t.Helper()
-
-	ch := make(chan handled, 10)
-	stop, err := Listen(func(req Request) { ch <- handled{req} })
-	if err != nil {
-		t.Fatalf("Listen() returned unexpected error: %s", err.Error())
-	}
-	t.Cleanup(stop)
-
-	return ch, stop
-}
-
-func receive(t *testing.T, ch <-chan handled) handled {
-	t.Helper()
-
-	select {
-	case h := <-ch:
-		return h
-	case <-time.After(5 * time.Second):
-		t.Fatal("Request was not handled")
-	}
-
-	return handled{}
-}
-
 func TestSendAndListen(t *testing.T) {
 	setBackupDir(t)
 	ch, _ := listenTest(t)
@@ -378,37 +394,158 @@ func TestSendAndListen(t *testing.T) {
 		t.Fatalf("Send() returned unexpected error: %s", err.Error())
 	}
 
-	h := receive(t, ch)
-	if h.req.Bucket != req.Bucket || !slices.Equal(h.req.Objects, req.Objects) {
-		t.Errorf("Incorrect request. Expected=%+v, received=%+v", req, h.req)
+	received := receive(t, ch)
+	if received.Bucket != req.Bucket || !slices.Equal(received.Objects, req.Objects) {
+		t.Errorf("Incorrect request. Expected=%+v, received=%+v", req, received)
 	}
 }
 
-func TestListen_InvalidRequest(t *testing.T) {
-	dir := setBackupDir(t)
-	ch, _ := listenTest(t)
+// Only valid requests that fit in the limit are handled, and the listener keeps accepting connections
+func TestListen_Requests(t *testing.T) {
+	// Pads a request to `size` bytes with a field that is ignored when decoding
+	padded := func(size int) []byte {
+		prefix, suffix := `{"bucket":"bucket","objects":["file"],"padding":"`, `"}`
 
-	// e.g. echo bucket | socat - UNIX-CONNECT:<socket>
+		return []byte(prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix)
+	}
+
+	var tests = []struct {
+		testname string
+		data     []byte
+		handled  bool
+	}{
+		{"OK_MAX_SIZE", padded(maxRequestSize), true},
+		// The byte read to detect requests that are too large lets a complete request of one byte more through
+		{"OK_MAX_SIZE_PLUS_ONE", padded(maxRequestSize + 1), true},
+		// The client connected and closed the connection without writing anything
+		{"OK_EMPTY", nil, false},
+		{"FAIL_INVALID", []byte("bucket\n"), false},
+		{"FAIL_TOO_LARGE", padded(maxRequestSize + 2), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.testname, func(t *testing.T) {
+			dir := setBackupDir(t)
+			ch, stop := listenTest(t)
+
+			conn, err := net.Dial("unix", socketPath(dir, os.Getpid()))
+			if err != nil {
+				t.Fatalf("Failed to connect to socket: %s", err.Error())
+			}
+			if _, err = conn.Write(tt.data); err != nil {
+				t.Fatalf("Failed to write to socket: %s", err.Error())
+			}
+			conn.Close()
+
+			// stop() waits for the handlers, so everything has been handled after it
+			received := waitForAccepted(t, ch)
+			stop()
+			for len(ch) > 0 {
+				received = append(received, <-ch)
+			}
+
+			if tt.handled {
+				if len(received) != 1 || received[0].Bucket != "bucket" || !slices.Equal(received[0].Objects, []string{"file"}) {
+					t.Errorf("Request should have been handled once, received %+v", received)
+				}
+			} else if len(received) > 0 {
+				t.Errorf("Request should not have been handled, received %+v", received)
+			}
+		})
+	}
+}
+
+// A client that connects and sends nothing must not keep stop() waiting
+func TestListen_ReadTimeout(t *testing.T) {
+	dir := setBackupDir(t)
+	ch, stop := listenTest(t)
+
+	start := time.Now() // Before connecting, so the read deadline of the silent client is set after this
 	conn, err := net.Dial("unix", socketPath(dir, os.Getpid()))
 	if err != nil {
 		t.Fatalf("Failed to connect to socket: %s", err.Error())
 	}
-	if _, err = conn.Write([]byte("bucket\n")); err != nil {
-		t.Fatalf("Failed to write to socket: %s", err.Error())
-	}
-	conn.Close()
+	defer conn.Close()
+	waitForAccepted(t, ch)
 
-	// Invalid request is only logged, and the listener keeps accepting connections
-	if err := Send(Request{Bucket: "bucket", Objects: []string{"file"}}); err != nil {
-		t.Fatalf("Send() returned unexpected error: %s", err.Error())
-	}
-	if h := receive(t, ch); h.req.Bucket != "bucket" {
-		t.Errorf("handle should only have received the valid request, received %+v", h.req)
-	}
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	// Takes readTimeout, so the limit leaves room for it
 	select {
-	case h := <-ch:
-		t.Errorf("handle should not have been called again, received %+v", h.req)
-	case <-time.After(100 * time.Millisecond):
+	case <-stopped:
+	case <-time.After(readTimeout + 5*time.Second):
+		t.Fatal("stop() did not return although reading from the silent client should have timed out")
+	}
+
+	// stop() must have waited for the handler of the silent client, otherwise the test passes without testing the timeout
+	if elapsed := time.Since(start); elapsed < readTimeout {
+		t.Errorf("stop() returned after %s, it should have waited for the read timeout", elapsed)
+	}
+}
+
+// fakeListener returns the results in `results` from Accept() in order, and then net.ErrClosed
+type fakeListener struct {
+	results []acceptResult
+}
+
+type acceptResult struct {
+	conn net.Conn
+	err  error
+}
+
+func (l *fakeListener) Accept() (net.Conn, error) {
+	if len(l.results) == 0 {
+		return nil, net.ErrClosed
+	}
+	r := l.results[0]
+	l.results = l.results[1:]
+
+	return r.conn, r.err
+}
+
+func (l *fakeListener) Close() error   { return nil }
+func (l *fakeListener) Addr() net.Addr { return &net.UnixAddr{Name: "fake", Net: "unix"} }
+
+// Errors from Accept() are retried until the listener is closed
+func TestAccept_Errors(t *testing.T) {
+	client, server := net.Pipe()
+	go func() {
+		_, _ = client.Write([]byte(`{"bucket":"bucket","objects":["file"]}`))
+		client.Close()
+	}()
+
+	// Two series of failures, separated by a successful connection
+	lst := &fakeListener{results: []acceptResult{
+		{err: errExpected}, {err: errExpected}, {err: errExpected},
+		{conn: server},
+		{err: errExpected},
+	}}
+
+	var handled []Request
+	var mu sync.Mutex
+	var handlers sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		accept(lst, func(req Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			handled = append(handled, req)
+		}, &handlers)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("accept() did not return after the listener was closed")
+	}
+	handlers.Wait()
+
+	if len(handled) != 1 || handled[0].Bucket != "bucket" {
+		t.Errorf("Only the request from the successful connection should have been handled, received %+v", handled)
 	}
 }
 
@@ -507,8 +644,8 @@ func TestSend_SocketError(t *testing.T) {
 		t.Errorf("Error should contain the socket path %s, received: %s", failingPath, err.Error())
 	}
 
-	if h := receive(t, ch); h.req.Bucket != "bucket" {
-		t.Errorf("Incorrect request. Expected bucket=bucket, received %+v", h.req)
+	if req := receive(t, ch); req.Bucket != "bucket" {
+		t.Errorf("Incorrect request. Expected bucket=bucket, received %+v", req)
 	}
 	if _, err = os.Lstat(failingPath); err != nil {
 		t.Errorf("Socket %s should not have been removed", failingPath)

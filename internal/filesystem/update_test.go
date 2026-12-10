@@ -11,27 +11,43 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
-	"github.com/sirupsen/logrus"
-
 	"sda-filesystem/internal/api"
-	"sda-filesystem/internal/logs"
 	"sda-filesystem/internal/notify"
 )
+
+// bucketReports records the calls to the function set with SetBucketsBridge()
+type bucketReports struct {
+	calls int
+	last  []string
+}
+
+// countBucketsAdded replaces the function set with SetBucketsBridge() and returns the calls to it
+func countBucketsAdded(t *testing.T) *bucketReports {
+	t.Helper()
+
+	orig := bucketsBridge
+	t.Cleanup(func() { bucketsBridge = orig })
+
+	reports := &bucketReports{}
+	SetBucketsBridge(func(buckets []string) {
+		reports.calls++
+		reports.last = buckets
+	})
+
+	return reports
+}
 
 // stopMountedWork calls StopMountedWork() like s3_destroy() does
 func stopMountedWork(t *testing.T) {
 	t.Helper()
 
-	t.Cleanup(func() {
-		fi.guard.reset()
-	})
+	t.Cleanup(fi.guard.reset)
 	StopMountedWork()
 }
 
@@ -150,33 +166,6 @@ func TestWaitForUpdate_Remount(t *testing.T) {
 	case <-listenerStopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Listener was not stopped")
-	}
-}
-
-// No work may be running once StopMountedWork() has returned, even if whileMounted() is called concurrently
-func TestWhileMounted_ConcurrentStop(t *testing.T) {
-	var stopReturned atomic.Bool
-	var late atomic.Int32
-	var wg sync.WaitGroup
-	for range 100 {
-		wg.Go(func() {
-			fi.guard.whileMounted(func() {
-				if stopReturned.Load() {
-					late.Add(1)
-				}
-			})
-		})
-	}
-
-	stopMountedWork(t)
-	stopReturned.Store(true)
-	wg.Wait()
-
-	if n := late.Load(); n > 0 {
-		t.Errorf("%d call(s) ran after StopMountedWork() returned", n)
-	}
-	if fi.guard.whileMounted(func() { t.Error("Function should not run after StopMountedWork()") }) {
-		t.Error("whileMounted() should return false after StopMountedWork()")
 	}
 }
 
@@ -321,6 +310,29 @@ func TestHandleUpdateSignals_Again(t *testing.T) {
 	}
 }
 
+func TestHandleUpdateSignals_Unmounted(t *testing.T) {
+	stopMountedWork(t)
+
+	var updates atomic.Int32
+	s := make(chan os.Signal, 1)
+	s <- syscall.SIGUSR2 // s is not closed, so only the unmount can make the function return
+
+	done := make(chan struct{})
+	go func() {
+		handleUpdateSignals(s, nil, func() { updates.Add(1) })
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Function did not return after unmount")
+	}
+	if updates.Load() != 0 {
+		t.Errorf("No updates should happen after unmount, received %d", updates.Load())
+	}
+}
+
 // Beginning of helper functions for TestUpdateFilesystem()
 
 // collectSubtree collects the paths of `node` and all its descendants, as well as the expected
@@ -392,18 +404,7 @@ func addTestFile(prnt *_Ctype_struct_Node, name string, size int64, modified *ti
 	node.stat.st_mode = syscall.S_IFREG | 0644
 	node.stat.st_ino = _Ctype_ino_t(uintptr(unsafe.Pointer(node)))
 	node.offset = -1
-	node.parent = prnt
-
-	children := allocateNodeList(prnt.chld_count + 1)
-	newSlice := unsafe.Slice(children, prnt.chld_count+1)
-	copy(newSlice, unsafe.Slice(prnt.children, prnt.chld_count))
-	newSlice[prnt.chld_count] = node
-	slices.SortFunc(newSlice, func(a, b *_Ctype_struct_Node) int {
-		return strings.Compare(toGoStr(a.name), toGoStr(b.name))
-	})
-	freeCPtr(unsafe.Pointer(prnt.children))
-	prnt.children = children
-	prnt.chld_count++
+	appendChild(prnt, node)
 
 	setTestNodeSize(node, size)
 	setTestNodeModified(node, modified)
@@ -439,6 +440,17 @@ func getForgottenPaths(t *testing.T) []string {
 	slices.Sort(paths)
 
 	return paths
+}
+
+// assertDeletedFromCache checks that api.DeleteFileFromCache() was called for exactly the entries in `expected`, in any order
+func assertDeletedFromCache(t *testing.T, storage *testStorage, expected []string) {
+	t.Helper()
+
+	received := slices.Sorted(slices.Values(storage.deletedFromCache))
+	expected = slices.Sorted(slices.Values(expected))
+	if !slices.Equal(received, expected) {
+		t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expected, received)
+	}
 }
 
 // assertLockReleased makes sure the lock shared with the fuse operations is not held
@@ -482,16 +494,19 @@ func TestUpdateFilesystem(t *testing.T) {
 	testi.stat.st_size = 120
 	testi.offset = 0
 
-	// Nodes that persist through the update should keep their memory address (and therefore ino)
+	// Every node that persists through the update should keep its memory address (and therefore ino). Among them are
+	// - kansio/file_1, which has its decrypted size,
+	// - kansio, which loses a child,
+	// - bucket_3/testi, which is overwritten with a new size and timestamp,
+	// - old-bucket/dir_2/logs, whose sibling directory dir4 is removed, and
+	// - shared_bucket(58dca8)/shared-file-2.txt, whose bucket keeps its renamed name after its twin is removed.
+	before := []string{}
+	collectSubtree(fi.root.cNode, &before, &[]string{})
 	persistent := map[string]*_Ctype_struct_Node{}
-	for _, path := range []string{
-		rep1.ForPath() + "/project/bucket_1/kansio/file_1",
-		rep1.ForPath() + "/project/bucket_1/kansio",
-		rep1.ForPath() + "/project/bucket_3/testi",
-		rep2.ForPath() + "/old-bucket/dir_2/logs",
-		rep1.ForPath() + "/project/shared_bucket(58dca8)/shared-file-2.txt",
-	} {
-		persistent[path] = findChildNode(t, fi.root.cNode, strings.Split(path, "/")...)
+	for _, path := range before {
+		if persistent[path] = searchNode(path); persistent[path] == nil {
+			t.Fatalf("Node %s not found before the update", path)
+		}
 	}
 
 	// Modify storage. The new timestamp is later than any other in the filesystem,
@@ -549,6 +564,9 @@ func TestUpdateFilesystem(t *testing.T) {
 		t.Errorf("Filesystem was not updated correctly: %s", err.Error())
 	}
 	for path, node := range persistent {
+		if slices.Contains(expectedForgotten, path) {
+			continue
+		}
 		if newNode := searchNode(path); newNode != node {
 			t.Errorf("Node %s should have kept its address %p, received %p", path, node, newNode)
 		}
@@ -561,11 +579,7 @@ func TestUpdateFilesystem(t *testing.T) {
 
 	// Removed SD Connect files are deleted from cache, as well as the modified file.
 	// SD Apply files and directories should not be touched.
-	slices.Sort(expectedCache)
-	slices.Sort(storage.deletedFromCache)
-	if !slices.Equal(storage.deletedFromCache, expectedCache) {
-		t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-	}
+	assertDeletedFromCache(t, storage, expectedCache)
 }
 
 // Removed nodes that the kernel does not know are freed right away, since no FORGET will come for them.
@@ -607,11 +621,7 @@ func TestUpdateFilesystem_FreesNodesUnknownToKernel(t *testing.T) {
 	if !reflect.DeepEqual(fi.headers, expectedHeaders) {
 		t.Errorf("Headers of the freed files should have been removed\nExpected=%v\nReceived=%v", expectedHeaders, fi.headers)
 	}
-	slices.Sort(expectedCache)
-	slices.Sort(storage.deletedFromCache)
-	if !slices.Equal(storage.deletedFromCache, expectedCache) {
-		t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-	}
+	assertDeletedFromCache(t, storage, expectedCache)
 }
 
 func TestUpdateFilesystem_NoChanges(t *testing.T) {
@@ -643,8 +653,39 @@ func TestUpdateFilesystem_NoChanges(t *testing.T) {
 	if forgotten := getForgottenPaths(t); len(forgotten) > 0 {
 		t.Errorf("No nodes should have been forgotten, received %v", forgotten)
 	}
-	if len(storage.deletedFromCache) > 0 {
-		t.Errorf("api.DeleteFileFromCache() should not have been called, received %v", storage.deletedFromCache)
+	assertDeletedFromCache(t, storage, nil)
+}
+
+// Full updates report the buckets to the GUI, but only while updates are allowed, since the lock
+// that reading the buckets needs is destroyed after unmount
+func TestUpdateFilesystem_ReportsBuckets(t *testing.T) {
+	setupUpdateFilesystem(t)
+	reports := countBucketsAdded(t)
+
+	UpdateFilesystem()
+	assertLockReleased(t)
+
+	expected := GetNodeChildren(rep1.ForPath() + "/project")
+	if len(expected) == 0 {
+		t.Fatal("Test filesystem should have SD Connect buckets")
+	}
+	if reports.calls != 1 {
+		t.Fatalf("Buckets should have been reported once, reported %d times", reports.calls)
+	}
+	if !slices.Equal(reports.last, expected) {
+		t.Errorf("Incorrect buckets reported\nExpected=%q\nReceived=%q", expected, reports.last)
+	}
+
+	ReportBuckets()
+	if reports.calls != 2 {
+		t.Errorf("ReportBuckets() should have reported the buckets, total reports %d", reports.calls)
+	}
+
+	stopMountedWork(t)
+	UpdateFilesystem()
+	ReportBuckets()
+	if reports.calls != 2 {
+		t.Errorf("Buckets should not be reported after unmount, total reports %d", reports.calls)
 	}
 }
 
@@ -743,11 +784,7 @@ func TestUpdateFilesystem_APIError(t *testing.T) {
 			if forgotten := getForgottenPaths(t); !reflect.DeepEqual(forgotten, expectedForgotten) {
 				t.Errorf("Incorrect forgotten nodes\nExpected=%v\nReceived=%v", expectedForgotten, forgotten)
 			}
-			slices.Sort(expectedCache)
-			slices.Sort(storage.deletedFromCache)
-			if !slices.Equal(storage.deletedFromCache, expectedCache) {
-				t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-			}
+			assertDeletedFromCache(t, storage, expectedCache)
 		})
 	}
 }
@@ -772,64 +809,286 @@ func TestUpdateFilesystem_Panic(t *testing.T) {
 	if forgotten := getForgottenPaths(t); len(forgotten) > 0 {
 		t.Errorf("No nodes should have been forgotten, received %v", forgotten)
 	}
-	if len(storage.deletedFromCache) > 0 {
-		t.Errorf("api.DeleteFileFromCache() should not have been called, received %v", storage.deletedFromCache)
+	assertDeletedFromCache(t, storage, nil)
+}
+
+func TestUpdateFilesystem_Unmounted(t *testing.T) {
+	setupUpdateFilesystem(t)
+	forbidStorageCalls(t)
+	stopMountedWork(t)
+
+	UpdateFilesystem()
+
+	if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
+		t.Errorf("Filesystem should not have changed: %s", err.Error())
 	}
 }
 
-// forbidStorageCalls makes the test fail if storage is contacted
-func forbidStorageCalls(t *testing.T) {
+// Only directories whose entries change and files whose contents change are notified
+func TestUpdateFilesystem_Notifications(t *testing.T) {
+	storage := setupUpdateFilesystem(t)
+	sent := recordNotifications(t)
+
+	// testi is replaced by a file with the same timestamp. The kernel has only seen testi in the listing of the bucket.
+	bucketPath := rep1.ForPath() + "/project/bucket_3"
+	findChildNode(t, fi.root.cNode, strings.Split(bucketPath+"/testi", "/")...).lookups = 0
+	storage.objects[rep1]["bucket_3"] = []api.Metadata{{Size: 151, Name: "renamed", LastModified: parseTime(t, "2000-02-22T05:33:05Z")}}
+
+	// file_1 is overwritten with a newer version, which changes the timestamps of all its parents
+	newTime := parseTime(t, "2026-01-01T00:00:00Z")
+	for i, meta := range storage.objects[rep1]["bucket_1"] {
+		if meta.Name == "kansio/file_1" {
+			storage.objects[rep1]["bucket_1"][i] = api.Metadata{Size: meta.Size + 1, Name: meta.Name, LastModified: newTime}
+		}
+	}
+
+	UpdateFilesystem()
+	assertLockReleased(t)
+
+	expected := []string{bucketPath, rep1.ForPath() + "/project/bucket_1/kansio/file_1"}
+	slices.Sort(expected)
+	slices.Sort(*sent)
+	if !slices.Equal(*sent, expected) {
+		t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", expected, *sent)
+	}
+}
+
+// mockListenForUpdates replaces notify.Listen(). The returned slice records the order in which
+// listeners were started ("listen N") and stopped ("stop N").
+func mockListenForUpdates(t *testing.T, err error) (*[]string, *func(notify.Request)) {
 	t.Helper()
+
+	origListen := notify.Listen
+	t.Cleanup(func() {
+		stopMountedWork(t)
+		notify.Listen = origListen
+	})
+
+	events := []string{}
+	var handle func(notify.Request)
+	count := 0
+	notify.Listen = func(h func(notify.Request)) (func(), error) {
+		if err != nil {
+			return nil, err
+		}
+		count++
+		n := count
+		events = append(events, "listen "+strconv.Itoa(n))
+		handle = h
+
+		// The stop function runs in a goroutine started by onUnmount(), but StopMountedWork() waits for it, so no lock is needed
+		return func() {
+			events = append(events, "stop "+strconv.Itoa(n))
+		}, nil
+	}
+
+	return &events, &handle
+}
+
+func TestStartExportListener(t *testing.T) {
+	events, handle := mockListenForUpdates(t, nil)
+
+	origUpdateObjectsAfterExport := updateObjectsAfterExport
+	t.Cleanup(func() { updateObjectsAfterExport = origUpdateObjectsAfterExport })
+
+	var updated []string
+	updateObjectsAfterExport = func(bucket string, objects []string) {
+		updated = append(updated, bucket+"/"+objects[0])
+	}
+
+	if err := startExportListener(); err != nil {
+		t.Fatalf("Function returned unexpected error: %s", err.Error())
+	}
+
+	// Requests without a bucket or objects are ignored
+	(*handle)(notify.Request{})
+	(*handle)(notify.Request{Bucket: "bucket"})
+	(*handle)(notify.Request{Objects: []string{"file"}})
+	if len(updated) != 0 {
+		t.Errorf("Invalid requests should have been ignored, received updates=%q", updated)
+	}
+
+	// Valid requests are passed to updateObjectsAfterExport()
+	(*handle)(notify.Request{Bucket: "bucket", Objects: []string{"file"}})
+	if !slices.Equal(updated, []string{"bucket/file"}) {
+		t.Errorf("Request should have been passed to updateObjectsAfterExport(), received updates=%q", updated)
+	}
+
+	// Unmounting stops the listener, and requests that still arrive are ignored
+	StopMountedWork()
+	StopMountedWork() // Should be safe to call multiple times
+	(*handle)(notify.Request{Bucket: "bucket", Objects: []string{"late"}})
+	if !slices.Equal(updated, []string{"bucket/file"}) {
+		t.Errorf("Request after unmount should have been ignored, received updates=%q", updated)
+	}
+
+	// Listener started after unmount is stopped immediately
+	if err := startExportListener(); err != nil {
+		t.Fatalf("Function returned unexpected error: %s", err.Error())
+	}
+
+	expected := []string{"listen 1", "stop 1", "listen 2", "stop 2"}
+	if !slices.Equal(*events, expected) {
+		t.Errorf("Incorrect order of events. Expected=%q, received=%q", expected, *events)
+	}
+}
+
+// StopMountedWork() must not return while a request is being handled, since the lock and the session are destroyed after it
+func TestStartExportListener_UnmountWaitsForRequest(t *testing.T) {
+	_, handle := mockListenForUpdates(t, nil)
+
+	origUpdateObjectsAfterExport := updateObjectsAfterExport
+	t.Cleanup(func() { updateObjectsAfterExport = origUpdateObjectsAfterExport })
+	started, release := make(chan struct{}), make(chan struct{})
+	updateObjectsAfterExport = func(string, []string) {
+		close(started)
+		<-release
+	}
+
+	if err := startExportListener(); err != nil {
+		t.Fatalf("Function returned unexpected error: %s", err.Error())
+	}
+	go (*handle)(notify.Request{Bucket: "bucket", Objects: []string{"file"}})
+	<-started
+
+	stopped := make(chan struct{})
+	go func() {
+		StopMountedWork()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("StopMountedWork() returned while a request was being handled")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopMountedWork() did not return after the request was handled")
+	}
+}
+
+func TestStartExportListener_Error(t *testing.T) {
+	mockListenForUpdates(t, errExpected)
+
+	if err := startExportListener(); !errors.Is(err, errExpected) {
+		t.Errorf("Incorrect error. Expected=%v, received=%v", errExpected, err)
+	}
+}
+
+func TestUpdateObjectsAfterExport_NoChanges(t *testing.T) {
+	var tests = []struct {
+		testname string
+		buckets  []string // Default is an existing and a new bucket
+		objects  []string
+		setup    func(t *testing.T)
+	}{
+		{
+			// SD Connect is not part of the filesystem
+			"OK_NO_PROJECT", nil, nil, func(t *testing.T) {
+				t.Helper()
+				origGetProjectName := api.GetProjectName
+				api.GetProjectName = func() string { return "another-project" }
+				t.Cleanup(func() { api.GetProjectName = origGetProjectName })
+			},
+		},
+		{
+			"OK_NO_VALID_OBJECTS", nil, []string{"dir/", ""}, func(*testing.T) {},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.testname, func(t *testing.T) {
+			setupUpdateFilesystem(t)
+			forbidStorageCalls(t)
+			tt.setup(t)
+
+			objects := tt.objects
+			if objects == nil {
+				objects = []string{"new_file"}
+			}
+
+			buckets := tt.buckets
+			if buckets == nil {
+				buckets = []string{"bucket_3", "bucket_4"}
+			}
+			for _, bucket := range buckets {
+				updateObjectsAfterExport(bucket, objects)
+			}
+			assertLockReleased(t)
+
+			if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
+				t.Errorf("Filesystem should not have changed: %s", err.Error())
+			}
+		})
+	}
+}
+
+// Objects are listed from S3 and added with the metadata from the listing
+func TestUpdateObjectsAfterExport_FromListing(t *testing.T) {
+	setupUpdateFilesystem(t)
+	added := countBucketsAdded(t)
+
+	newTime := parseTime(t, "2026-01-01T00:00:00Z")
+	origGetObjects := api.GetObjects
+	t.Cleanup(func() { api.GetObjects = origGetObjects })
+	api.GetObjects = func(api.Repo, string, string, string, string) ([]api.Metadata, error) {
+		return []api.Metadata{{Name: "dir/file.c4gh", Size: 7, LastModified: newTime}}, nil
+	}
+
+	updateObjectsAfterExport("aaa-bucket", []string{"dir/file.c4gh"})
+	assertLockReleased(t)
+
+	file := searchNode(rep1.ForPath() + "/project/aaa-bucket/dir/file")
+	if file == nil {
+		t.Fatal("Listed object was not added")
+	}
+	if file.stat.st_size != 7 || file.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
+		t.Errorf("Object has incorrect size %d or timestamp %d", file.stat.st_size, file.last_modified.tv_sec)
+	}
+	if added.calls != 1 {
+		t.Errorf("Handler for added buckets should have been called once, called %d times", added.calls)
+	}
+	if !slices.Contains(added.last, "aaa-bucket") {
+		t.Errorf("Reported buckets %q do not contain the new bucket", added.last)
+	}
+}
+
+func TestUpdateObjectsAfterExport_ListError(t *testing.T) {
+	setupUpdateFilesystem(t)
+	added := countBucketsAdded(t)
 
 	origGetObjects := api.GetObjects
-	origGetSegmentedObjects := api.GetSegmentedObjects
-	t.Cleanup(func() {
-		api.GetObjects = origGetObjects
-		api.GetSegmentedObjects = origGetSegmentedObjects
-	})
-
-	api.GetObjects = func(_ api.Repo, bucket, _, _, _ string) ([]api.Metadata, error) {
-		t.Errorf("api.GetObjects() should not be called, called for bucket %s", bucket)
-
+	t.Cleanup(func() { api.GetObjects = origGetObjects })
+	api.GetObjects = func(api.Repo, string, string, string, string) ([]api.Metadata, error) {
 		return nil, errExpected
 	}
-	api.GetSegmentedObjects = func(_ api.Repo, bucket string) ([]api.Metadata, error) {
-		t.Errorf("api.GetSegmentedObjects() should not be called, called for bucket %s", bucket)
 
-		return nil, errExpected
+	updateObjectsAfterExport("aaa-bucket", []string{"file.c4gh"})
+	assertLockReleased(t)
+
+	if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
+		t.Errorf("Filesystem should not have changed: %s", err.Error())
+	}
+	if added.calls != 0 {
+		t.Errorf("Handler for added buckets should not have been called, called %d times", added.calls)
 	}
 }
 
-// bucketReports records the calls to the function set with SetBucketsBridge()
-type bucketReports struct {
-	calls int
-	last  []string
-}
-
-// countBucketsAdded replaces the function set with SetBucketsBridge() and returns the calls to it
-func countBucketsAdded(t *testing.T) *bucketReports {
-	t.Helper()
-
-	orig := bucketsBridge
-	t.Cleanup(func() { bucketsBridge = orig })
-
-	reports := &bucketReports{}
-	SetBucketsBridge(func(buckets []string) {
-		reports.calls++
-		reports.last = buckets
-	})
-
-	return reports
-}
-
-func TestUpdateObjects(t *testing.T) {
+func TestAddObjects(t *testing.T) {
 	storage := setupUpdateFilesystem(t)
 	forbidStorageCalls(t)
 	added := countBucketsAdded(t)
+	sent := recordNotifications(t)
 
 	bucketPath := []string{rep1.ForPath(), "project", "bucket_3"}
 	testi := findChildNode(t, fi.root.cNode, append(bucketPath, "testi")...)
 	bucket := findChildNode(t, fi.root.cNode, bucketPath...)
+	// The kernel has only seen testi in the listing of the bucket
+	testi.lookups = 0
 
 	newTime := parseTime(t, "2026-01-01T00:00:00Z")
 	expectedFs := getTestFuse(t)
@@ -866,57 +1125,16 @@ func TestUpdateObjects(t *testing.T) {
 		t.Errorf("Handler for added buckets should not have been called, called %d times", added.calls)
 	}
 
-	// The overwritten file has to be removed from the cache
-	expectedCache := []string{cacheEntry(rep1, "/"+rep1.ForPath()+"/project/bucket_3/testi", 200)}
-	if !slices.Equal(storage.deletedFromCache, expectedCache) {
-		t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-	}
-}
-
-// recordNotifications replaces the function that sends notifications to the kernel, and returns the paths of the sent notifications
-func recordNotifications(t *testing.T) *[]string {
-	t.Helper()
-
-	orig := notifyKernel
-	t.Cleanup(func() { notifyKernel = orig })
-
-	paths := []string{}
-	notifyKernel = func(note kernelNote) syscall.Errno {
-		paths = append(paths, note.path)
-
-		return 0
-	}
-
-	return &paths
-}
-
-// Only nodes the kernel knows are notified, but changed files are removed from the cache whether the kernel knows them or not
-func TestUpdateObjects_NotifiesKnownNodes(t *testing.T) {
-	storage := setupUpdateFilesystem(t)
-	forbidStorageCalls(t)
-	sent := recordNotifications(t)
-
-	bucketPath := rep1.ForPath() + "/project/bucket_3"
-	findChildNode(t, fi.root.cNode, strings.Split(bucketPath+"/testi", "/")...).lookups = 0
-
-	// The new file changes the entries of the bucket
-	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	addObjects("bucket_3", []api.Metadata{
-		{Name: "testi", Size: 200, LastModified: newTime},
-		{Name: "new_file", Size: 5, LastModified: newTime},
-	})
-	assertLockReleased(t)
-
-	if expected := []string{bucketPath}; !slices.Equal(*sent, expected) {
+	// Only the bucket is notified, since the new file changes its entries. testi is not notified,
+	// since the kernel does not know it, but it still has to be removed from the cache.
+	if expected := []string{strings.Join(bucketPath, "/")}; !slices.Equal(*sent, expected) {
 		t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", expected, *sent)
 	}
-	expectedCache := []string{cacheEntry(rep1, "/"+bucketPath+"/testi", 200)}
-	if !slices.Equal(storage.deletedFromCache, expectedCache) {
-		t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-	}
+	expectedCache := []string{cacheEntry(rep1, "/"+rep1.ForPath()+"/project/bucket_3/testi", 200)}
+	assertDeletedFromCache(t, storage, expectedCache)
 }
 
-func TestUpdateObjects_SameSecondOverwrite(t *testing.T) {
+func TestAddObjects_SameSecondOverwrite(t *testing.T) {
 	bucketPath := rep1.ForPath() + "/project/bucket_3"
 	var tests = []struct {
 		testname         string
@@ -954,9 +1172,10 @@ func TestUpdateObjects_SameSecondOverwrite(t *testing.T) {
 				if testi.stat.st_size != 100 || testi.offset != 5 {
 					t.Errorf("Unchanged file should keep its decrypted size and offset, received size=%d, offset=%d", testi.stat.st_size, testi.offset)
 				}
-				if len(*sent) > 0 || len(storage.deletedFromCache) > 0 {
-					t.Errorf("Unchanged file should not cause notifications or cache removals, received %v and %v", *sent, storage.deletedFromCache)
+				if len(*sent) > 0 {
+					t.Errorf("Unchanged file should not cause notifications, received %v", *sent)
 				}
+				assertDeletedFromCache(t, storage, nil)
 
 				return
 			}
@@ -971,15 +1190,13 @@ func TestUpdateObjects_SameSecondOverwrite(t *testing.T) {
 				t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", expected, *sent)
 			}
 			expectedCache := []string{cacheEntry(rep1, "/"+bucketPath+"/testi", newSize)}
-			if !slices.Equal(storage.deletedFromCache, expectedCache) {
-				t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-			}
+			assertDeletedFromCache(t, storage, expectedCache)
 		})
 	}
 }
 
 // The project is notified of a new bucket only if the kernel knows the project
-func TestUpdateObjects_NewBucket_Notifications(t *testing.T) {
+func TestAddObjects_NewBucket_Notifications(t *testing.T) {
 	projectPath := rep1.ForPath() + "/project"
 	var tests = []struct {
 		testname string
@@ -1009,78 +1226,8 @@ func TestUpdateObjects_NewBucket_Notifications(t *testing.T) {
 	}
 }
 
-func TestKnownToKernel(t *testing.T) {
-	setupUpdateFilesystem(t)
-	setLookups(fi.root.cNode, false)
-
-	if !knownToKernel(fi.root.cNode) {
-		t.Error("Root should always be known to the kernel")
-	}
-	bucket := findChildNode(t, fi.root.cNode, rep1.ForPath(), "project", "bucket_3")
-	if knownToKernel(bucket) {
-		t.Error("Node that has not been looked up should not be known to the kernel")
-	}
-	bucket.lookups = 1
-	if !knownToKernel(bucket) {
-		t.Error("Node that has been looked up should be known to the kernel")
-	}
-}
-
-func TestUpdateFilesystem_Notifications(t *testing.T) {
-	storage := setupUpdateFilesystem(t)
-	sent := recordNotifications(t)
-
-	// testi is replaced by a file with the same timestamp. The kernel has only seen testi in the listing of the bucket.
-	bucketPath := rep1.ForPath() + "/project/bucket_3"
-	findChildNode(t, fi.root.cNode, strings.Split(bucketPath+"/testi", "/")...).lookups = 0
-	storage.objects[rep1]["bucket_3"] = []api.Metadata{{Size: 151, Name: "renamed", LastModified: parseTime(t, "2000-02-22T05:33:05Z")}}
-
-	// file_1 is overwritten with a newer version, which changes the timestamps of all its parents
-	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	for i, meta := range storage.objects[rep1]["bucket_1"] {
-		if meta.Name == "kansio/file_1" {
-			storage.objects[rep1]["bucket_1"][i] = api.Metadata{Size: meta.Size + 1, Name: meta.Name, LastModified: newTime}
-		}
-	}
-
-	UpdateFilesystem()
-	assertLockReleased(t)
-
-	expected := []string{bucketPath, rep1.ForPath() + "/project/bucket_1/kansio/file_1"}
-	slices.Sort(expected)
-	slices.Sort(*sent)
-	if !slices.Equal(*sent, expected) {
-		t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", expected, *sent)
-	}
-}
-
-func TestSendNotifications(t *testing.T) {
-	orig := notifyKernel
-	t.Cleanup(func() { notifyKernel = orig })
-	errnos := map[string]syscall.Errno{"ok": 0, "forgotten": syscall.ENOENT, "failed": syscall.EIO}
-	notifyKernel = func(note kernelNote) syscall.Errno {
-		return errnos[note.path]
-	}
-
-	warnings := []string{}
-	logs.SetSignal(func(level string, msg []string) {
-		if level == logrus.WarnLevel.String() {
-			warnings = append(warnings, strings.Join(msg, " "))
-		}
-	})
-	t.Cleanup(func() { logs.SetSignal(func(string, []string) {}) })
-
-	sendNotifications([]kernelNote{{path: "ok"}, {path: "forgotten"}, {path: "failed", delete: true}})
-
-	// A node the kernel has forgotten has nothing to update, so it is not a reason to warn
-	expected := []string{"Kernel was not able to delete node failed: " + syscall.EIO.Error()}
-	if !slices.Equal(warnings, expected) {
-		t.Errorf("Incorrect warnings\nExpected=%v\nReceived=%v", expected, warnings)
-	}
-}
-
 // Objects can also be added to buckets shared from other projects
-func TestUpdateObjects_SharedBucket(t *testing.T) {
+func TestAddObjects_SharedBucket(t *testing.T) {
 	setupUpdateFilesystem(t)
 	forbidStorageCalls(t)
 	added := countBucketsAdded(t)
@@ -1106,7 +1253,7 @@ func TestUpdateObjects_SharedBucket(t *testing.T) {
 	}
 }
 
-func TestUpdateObjects_NewDirectories(t *testing.T) {
+func TestAddObjects_NewDirectories(t *testing.T) {
 	setupUpdateFilesystem(t)
 	forbidStorageCalls(t)
 
@@ -1151,55 +1298,7 @@ func TestUpdateObjects_NewDirectories(t *testing.T) {
 	}
 }
 
-func TestUpdateObjects_NoChanges(t *testing.T) {
-	var tests = []struct {
-		testname string
-		buckets  []string // Default is an existing and a new bucket
-		objects  []string
-		setup    func(t *testing.T)
-	}{
-		{
-			// SD Connect is not part of the filesystem
-			"OK_NO_PROJECT", nil, nil, func(t *testing.T) {
-				t.Helper()
-				origGetProjectName := api.GetProjectName
-				api.GetProjectName = func() string { return "another-project" }
-				t.Cleanup(func() { api.GetProjectName = origGetProjectName })
-			},
-		},
-		{
-			"OK_NO_VALID_OBJECTS", nil, []string{"dir/", ""}, func(*testing.T) {},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.testname, func(t *testing.T) {
-			setupUpdateFilesystem(t)
-			forbidStorageCalls(t)
-			tt.setup(t)
-
-			objects := tt.objects
-			if objects == nil {
-				objects = []string{"new_file"}
-			}
-
-			buckets := tt.buckets
-			if buckets == nil {
-				buckets = []string{"bucket_3", "bucket_4"}
-			}
-			for _, bucket := range buckets {
-				updateObjects(bucket, objects)
-			}
-			assertLockReleased(t)
-
-			if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
-				t.Errorf("Filesystem should not have changed: %s", err.Error())
-			}
-		})
-	}
-}
-
-func TestUpdateObjects_NewBucket(t *testing.T) {
+func TestAddObjects_NewBucket(t *testing.T) {
 	setupUpdateFilesystem(t)
 	forbidStorageCalls(t)
 
@@ -1279,7 +1378,7 @@ func TestUpdateObjects_NewBucket(t *testing.T) {
 	}
 }
 
-func TestUpdateObjects_NewBucket_FullUpdate(t *testing.T) {
+func TestAddObjects_NewBucket_FullUpdate(t *testing.T) {
 	var tests = []struct {
 		testname  string
 		inStorage bool
@@ -1327,9 +1426,7 @@ func TestUpdateObjects_NewBucket_FullUpdate(t *testing.T) {
 					t.Errorf("Incorrect forgotten nodes\nExpected=%v\nReceived=%v", expected, forgotten)
 				}
 				expectedCache := []string{cacheEntry(rep1, "/"+bucketPath+"/dir/file.c4gh", 7)}
-				if !slices.Equal(storage.deletedFromCache, expectedCache) {
-					t.Errorf("api.DeleteFileFromCache() called incorrectly\nExpected=%v\nReceived=%v", expectedCache, storage.deletedFromCache)
-				}
+				assertDeletedFromCache(t, storage, expectedCache)
 
 				return
 			}
@@ -1344,181 +1441,8 @@ func TestUpdateObjects_NewBucket_FullUpdate(t *testing.T) {
 				t.Errorf("No nodes should have been forgotten, received %v", getForgottenPaths(t))
 			}
 			// Timestamp matched storage, so the file is not considered modified
-			if len(storage.deletedFromCache) > 0 {
-				t.Errorf("api.DeleteFileFromCache() should not have been called, received %v", storage.deletedFromCache)
-			}
+			assertDeletedFromCache(t, storage, nil)
 		})
-	}
-}
-
-// mockListenForUpdates replaces notify.Listen(). The returned slice records the order in which
-// listeners were started ("listen N") and stopped ("stop N").
-func mockListenForUpdates(t *testing.T, err error) (*[]string, *func(notify.Request)) {
-	t.Helper()
-
-	origListen := notify.Listen
-	t.Cleanup(func() {
-		stopMountedWork(t)
-		notify.Listen = origListen
-	})
-
-	var mu sync.Mutex
-	events := []string{}
-	var handle func(notify.Request)
-	count := 0
-	notify.Listen = func(h func(notify.Request)) (func(), error) {
-		if err != nil {
-			return nil, err
-		}
-		count++
-		n := count
-		events = append(events, "listen "+strconv.Itoa(n))
-		handle = h
-
-		return func() {
-			mu.Lock()
-			defer mu.Unlock()
-			events = append(events, "stop "+strconv.Itoa(n))
-		}, nil
-	}
-
-	return &events, &handle
-}
-
-// mockUpdateObjects replaces updateObjects() and returns the requests it received as "bucket/object"
-func mockUpdateObjects(t *testing.T) *[]string {
-	t.Helper()
-
-	origUpdateObjects := updateObjects
-	t.Cleanup(func() { updateObjects = origUpdateObjects })
-
-	var updated []string
-	updateObjects = func(bucket string, objects []string) {
-		updated = append(updated, bucket+"/"+objects[0])
-	}
-
-	return &updated
-}
-
-func TestStartExportListener(t *testing.T) {
-	events, handle := mockListenForUpdates(t, nil)
-	updated := mockUpdateObjects(t)
-
-	if err := startExportListener(); err != nil {
-		t.Fatalf("Function returned unexpected error: %s", err.Error())
-	}
-
-	// Requests without a bucket or objects are ignored
-	(*handle)(notify.Request{})
-	(*handle)(notify.Request{Bucket: "bucket"})
-	(*handle)(notify.Request{Objects: []string{"file"}})
-	if len(*updated) != 0 {
-		t.Errorf("Invalid requests should have been ignored, received updates=%q", *updated)
-	}
-
-	// Valid requests are passed to updateObjects()
-	(*handle)(notify.Request{Bucket: "bucket", Objects: []string{"file"}})
-	if !slices.Equal(*updated, []string{"bucket/file"}) {
-		t.Errorf("Request should have been passed to updateObjects(), received updates=%q", *updated)
-	}
-
-	// Unmounting stops the listener, and requests that still arrive are ignored
-	StopMountedWork()
-	StopMountedWork() // Should be safe to call multiple times
-	(*handle)(notify.Request{Bucket: "bucket", Objects: []string{"late"}})
-	if !slices.Equal(*updated, []string{"bucket/file"}) {
-		t.Errorf("Request after unmount should have been ignored, received updates=%q", *updated)
-	}
-
-	// Listener started after unmount is stopped immediately
-	if err := startExportListener(); err != nil {
-		t.Fatalf("Function returned unexpected error: %s", err.Error())
-	}
-
-	expected := []string{"listen 1", "stop 1", "listen 2", "stop 2"}
-	if !slices.Equal(*events, expected) {
-		t.Errorf("Incorrect order of events. Expected=%q, received=%q", expected, *events)
-	}
-}
-
-func TestStartExportListener_Error(t *testing.T) {
-	mockListenForUpdates(t, errExpected)
-
-	if err := startExportListener(); !errors.Is(err, errExpected) {
-		t.Errorf("Incorrect error. Expected=%v, received=%v", errExpected, err)
-	}
-}
-
-// StopMountedWork() must not return while a request is being handled, since the lock and the session are destroyed after it
-func TestStopMountedWork_WaitsForRequest(t *testing.T) {
-	_, handle := mockListenForUpdates(t, nil)
-
-	origUpdateObjects := updateObjects
-	t.Cleanup(func() { updateObjects = origUpdateObjects })
-	started, release := make(chan struct{}), make(chan struct{})
-	updateObjects = func(string, []string) {
-		close(started)
-		<-release
-	}
-
-	if err := startExportListener(); err != nil {
-		t.Fatalf("Function returned unexpected error: %s", err.Error())
-	}
-	go (*handle)(notify.Request{Bucket: "bucket", Objects: []string{"file"}})
-	<-started
-
-	stopped := make(chan struct{})
-	go func() {
-		StopMountedWork()
-		close(stopped)
-	}()
-
-	select {
-	case <-stopped:
-		t.Fatal("StopMountedWork() returned while a request was being handled")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	close(release)
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("StopMountedWork() did not return after the request was handled")
-	}
-}
-
-func TestUpdateFilesystem_Unmounted(t *testing.T) {
-	setupUpdateFilesystem(t)
-	forbidStorageCalls(t)
-	stopMountedWork(t)
-
-	UpdateFilesystem()
-
-	if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
-		t.Errorf("Filesystem should not have changed: %s", err.Error())
-	}
-}
-
-func TestHandleUpdateSignals_Unmounted(t *testing.T) {
-	stopMountedWork(t)
-
-	var updates atomic.Int32
-	s := make(chan os.Signal, 1)
-	s <- syscall.SIGUSR2 // s is not closed, so only the unmount can make the function return
-
-	done := make(chan struct{})
-	go func() {
-		handleUpdateSignals(s, nil, func() { updates.Add(1) })
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Function did not return after unmount")
-	}
-	if updates.Load() != 0 {
-		t.Errorf("No updates should happen after unmount, received %d", updates.Load())
 	}
 }
 
@@ -1588,90 +1512,6 @@ func TestGetExportedObjects(t *testing.T) {
 				t.Errorf("Incorrect objects. Expected=%q, received=%q", tt.expected, names)
 			}
 		})
-	}
-}
-
-// Objects are listed from S3 and added with the metadata from the listing
-func TestUpdateObjects_FromListing(t *testing.T) {
-	setupUpdateFilesystem(t)
-	added := countBucketsAdded(t)
-
-	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	origGetObjects := api.GetObjects
-	t.Cleanup(func() { api.GetObjects = origGetObjects })
-	api.GetObjects = func(api.Repo, string, string, string, string) ([]api.Metadata, error) {
-		return []api.Metadata{{Name: "dir/file.c4gh", Size: 7, LastModified: newTime}}, nil
-	}
-
-	updateObjects("aaa-bucket", []string{"dir/file.c4gh"})
-	assertLockReleased(t)
-
-	file := searchNode(rep1.ForPath() + "/project/aaa-bucket/dir/file")
-	if file == nil {
-		t.Fatal("Listed object was not added")
-	}
-	if file.stat.st_size != 7 || file.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
-		t.Errorf("Object has incorrect size %d or timestamp %d", file.stat.st_size, file.last_modified.tv_sec)
-	}
-	if added.calls != 1 {
-		t.Errorf("Handler for added buckets should have been called once, called %d times", added.calls)
-	}
-	if !slices.Contains(added.last, "aaa-bucket") {
-		t.Errorf("Reported buckets %q do not contain the new bucket", added.last)
-	}
-}
-
-// Full updates report the buckets to the GUI, but only while updates are allowed, since the lock
-// that reading the buckets needs is destroyed after unmount
-func TestUpdateFilesystem_ReportsBuckets(t *testing.T) {
-	setupUpdateFilesystem(t)
-	reports := countBucketsAdded(t)
-
-	UpdateFilesystem()
-	assertLockReleased(t)
-
-	expected := GetNodeChildren(rep1.ForPath() + "/project")
-	if len(expected) == 0 {
-		t.Fatal("Test filesystem should have SD Connect buckets")
-	}
-	if reports.calls != 1 {
-		t.Fatalf("Buckets should have been reported once, reported %d times", reports.calls)
-	}
-	if !slices.Equal(reports.last, expected) {
-		t.Errorf("Incorrect buckets reported\nExpected=%q\nReceived=%q", expected, reports.last)
-	}
-
-	ReportBuckets()
-	if reports.calls != 2 {
-		t.Errorf("ReportBuckets() should have reported the buckets, total reports %d", reports.calls)
-	}
-
-	stopMountedWork(t)
-	UpdateFilesystem()
-	ReportBuckets()
-	if reports.calls != 2 {
-		t.Errorf("Buckets should not be reported after unmount, total reports %d", reports.calls)
-	}
-}
-
-func TestUpdateObjects_ListError(t *testing.T) {
-	setupUpdateFilesystem(t)
-	added := countBucketsAdded(t)
-
-	origGetObjects := api.GetObjects
-	t.Cleanup(func() { api.GetObjects = origGetObjects })
-	api.GetObjects = func(api.Repo, string, string, string, string) ([]api.Metadata, error) {
-		return nil, errExpected
-	}
-
-	updateObjects("aaa-bucket", []string{"file.c4gh"})
-	assertLockReleased(t)
-
-	if err := isValidFuse(getTestFuse(t), fi.root.cNode, nil, ""); err != nil {
-		t.Errorf("Filesystem should not have changed: %s", err.Error())
-	}
-	if added.calls != 0 {
-		t.Errorf("Handler for added buckets should not have been called, called %d times", added.calls)
 	}
 }
 

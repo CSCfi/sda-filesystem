@@ -7,7 +7,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"sda-filesystem/test"
 )
@@ -16,6 +18,35 @@ var r *rand.Rand
 
 func init() {
 	r = rand.New(rand.NewSource(111)) // #nosec G404
+}
+
+func createFuseFiles(node *_Ctype_struct_Node, path string) error {
+	nodePath := path + "/" + toGoStr(node.name)
+	if node.stat.st_mode&syscall.S_IFREG > 0 {
+		err := os.WriteFile(nodePath, []byte("I am a file"), 0600)
+		if err != nil {
+			return fmt.Errorf("failed to create file %s: %s", nodePath, err.Error())
+		}
+
+		return nil
+	}
+
+	if err := os.MkdirAll(nodePath, 0755); err != nil {
+		return fmt.Errorf("failed to create folder %s: %s", nodePath, err.Error())
+	}
+	if node.chld_count == 0 {
+		return nil
+	}
+
+	children := unsafe.Slice(node.children, node.chld_count)
+	for i := range children {
+		err := createFuseFiles(children[i], nodePath)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func TestCheckPID(t *testing.T) {

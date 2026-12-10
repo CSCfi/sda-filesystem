@@ -20,6 +20,8 @@ import (
 const socketPattern = "update-*.sock"
 
 // maxRequestSize limits how much is read from a single connection
+// A complete request may be one byte longer, since that byte is read to tell a request that is too large
+// from one that has been cut off.
 const maxRequestSize = 16 << 20
 
 // backupDir is used for the socket directory if the user has no runtime directory
@@ -27,7 +29,6 @@ var backupDir = "/tmp"
 
 const readTimeout = 5 * time.Second
 const sendTimeout = 5 * time.Second
-const acceptRetryDelay = 500 * time.Millisecond
 
 // Request informs the filesystems that `Objects` have been uploaded to SD Connect bucket `Bucket`
 type Request struct {
@@ -206,17 +207,24 @@ var Listen = func(handle func(Request)) (stop func(), err error) {
 // accept accepts connections from `lst` until it is closed. Each connection is handled
 // in a goroutine tracked by `handlers`.
 func accept(lst net.Listener, handle func(Request), handlers *sync.WaitGroup) {
+	delay := time.Duration(0)
 	for {
 		conn, err := lst.Accept()
 		if errors.Is(err, net.ErrClosed) {
 			return
 		}
 		if err != nil {
-			logs.Warningf("Failed to accept update request: %w", err)
-			time.Sleep(acceptRetryDelay)
+			if delay == 0 {
+				logs.Warningf("Failed to accept update request: %w", err)
+				delay = 5 * time.Millisecond
+			} else {
+				delay = min(2*delay, time.Second)
+			}
+			time.Sleep(delay)
 
 			continue
 		}
+		delay = 0
 
 		handlers.Go(func() {
 			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
@@ -233,6 +241,7 @@ func accept(lst net.Listener, handle func(Request), handlers *sync.WaitGroup) {
 			case errors.Is(err, io.EOF):
 				// The client connected and sent nothing
 			case lr.N == 0:
+				// The request was cut off by the limit
 				logs.Warningf("Request from socket exceeds %d bytes", maxRequestSize)
 			default:
 				logs.Warningf("Failed to decode request received from socket: %v", err)
