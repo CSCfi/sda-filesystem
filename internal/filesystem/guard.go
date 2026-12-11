@@ -1,6 +1,8 @@
 package filesystem
 
-import "sync"
+import (
+	"sync"
+)
 
 // mountGuard keeps work that needs the lock or the session, e.g. updates, from running after the destroy
 // operation, since both are destroyed after it. Such work is run with whileMounted() or onUnmount(), and

@@ -35,6 +35,7 @@ type App struct {
 	paniced     bool
 	fuseStarted atomic.Bool // Frontend may call InitFuse() again when reloaded in dev mode
 	mounted     atomic.Bool
+	fuseDone    chan struct{} // Closed once MountFilesystem() has returned, guarded by mountLock
 }
 
 // NewApp creates a new App application struct
@@ -63,10 +64,24 @@ func (a *App) Quit() {
 
 			return
 		}
+		a.waitForFuse()
 	}
 
 	a.preventQuit.Store(false)
 	wailsruntime.Quit(a.ctx)
+}
+
+// waitForFuse waits until MountFilesystem() has returned, so that the whitelisted keys
+// are deleted before the app exits
+func (a *App) waitForFuse() {
+	a.mountLock.Lock()
+	done := a.fuseDone
+	a.mountLock.Unlock()
+
+	if done == nil {
+		return
+	}
+	<-done
 }
 
 func (a *App) Panic() {
@@ -222,8 +237,15 @@ func (a *App) InitFuse() {
 		return
 	}
 
+	done := make(chan struct{})
+	a.mountLock.Lock()
+	a.fuseDone = done
+	a.mountLock.Unlock()
+
 	a.preventQuit.Store(true)
 	go func() {
+		defer close(done) // Runs after MountFilesystem() has deleted the whitelisted keys
+
 		var wait = make(chan struct{})
 		go func() {
 			<-wait // Wait for fuse to be ready
@@ -242,6 +264,7 @@ func (a *App) InitFuse() {
 				wailsruntime.EventsEmit(a.ctx, "fuseReady")
 			}()
 		}()
+
 		ret := filesystem.MountFilesystem(a.getMountPoint(), a.ph.trackProjectProgress, wait)
 		if ret > 0 {
 			logs.Errorf("Exit status %d", ret)

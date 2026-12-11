@@ -118,6 +118,8 @@ func MountFilesystem(mount string, fun func(api.Repo, string, int), ready chan s
 	fi.root = nil
 	fi.state.se = nil // Session was destroyed in mount_filesystem()
 
+	api.DeleteWhitelistedKeys()
+
 	if ret < 0 {
 		logs.Errorf("FUSE session loop error: %v", syscall.Errno(-ret))
 
@@ -129,10 +131,6 @@ func MountFilesystem(mount string, fun func(api.Repo, string, int), ready chan s
 
 // UnmountFilesystem unmounts fuse, causing the memory in C to be freed in DestroyFilesystem()
 func UnmountFilesystem() error {
-	unlockFun := rwLockState()
-	api.DeleteWhitelistedKeys()
-	unlockFun()
-
 	return mountpoint.Unmount(fi.mount)
 }
 
