@@ -25,30 +25,26 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// runtimeRoot is a temporary directory under which tests may create the runtime directory of the user
-var runtimeRoot string
-
-// userRuntime returns the path that XDG_RUNTIME_DIR points to in tests
+// userRuntime returns the runtime directory of the user under runtimeBase
 func userRuntime() string {
-	return filepath.Join(runtimeRoot, strconv.Itoa(os.Getuid()))
+	return filepath.Join(runtimeBase, strconv.Itoa(os.Getuid()))
 }
 
-// setBackupDir points backupDir to a temporary directory for the duration of the test and returns the socket directory.
-// XDG_RUNTIME_DIR is pointed to userRuntime(), which does not exist unless the test creates it, so backupDir is used.
-func setBackupDir(t *testing.T) string {
+// setSocketDirs points backupDir and runtimeBase to temporary directories for the duration of the test,
+// so that tests never touch the sockets of a real Data Gateway. The runtime directory does not exist
+// unless the test creates it with userRuntime(), so the returned socket directory is under backupDir.
+func setSocketDirs(t *testing.T) string {
 	t.Helper()
 
-	origBackup := backupDir
-	backupDir, runtimeRoot = shortTempDir(t), shortTempDir(t)
-	t.Cleanup(func() { backupDir = origBackup })
-	t.Setenv("XDG_RUNTIME_DIR", userRuntime())
+	origBackup, origRuntime := backupDir, runtimeBase
+	backupDir, runtimeBase = shortTempDir(t), shortTempDir(t)
+	t.Cleanup(func() { backupDir, runtimeBase = origBackup, origRuntime })
 
 	return filepath.Join(backupDir, fmt.Sprintf("data-gateway-%d", os.Getuid()))
 }
 
 // shortTempDir is like t.TempDir(), but the directory is created directly under /tmp so that socket paths stay
-// below their limit (104 bytes on macOS, 108 on Linux). t.TempDir() adds the test name to the path, and on macOS
-// it is also under the long $TMPDIR, e.g. /var/folders/xx/.../T/.
+// below their limit (104 bytes on macOS, 108 on Linux).
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 
@@ -108,60 +104,80 @@ func waitForAccepted(t *testing.T, ch <-chan Request) []Request {
 	}
 }
 
-func TestDir_RuntimeDir(t *testing.T) {
+// mkdirPerm creates directory `dir` with permissions `perm“
+func mkdirPerm(t *testing.T, dir string, perm os.FileMode) {
+	t.Helper()
+
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatalf("Failed to create directory: %s", err.Error())
+	}
+	if err := os.Chmod(dir, perm); err != nil {
+		t.Fatalf("Failed to change permissions: %s", err.Error())
+	}
+}
+
+// The runtime directory is used if it exists and is private to the user, otherwise the directory under backupDir is used
+func TestDir(t *testing.T) {
 	var tests = []struct {
-		testname   string
-		setup      func(t *testing.T, runtime string)
+		testname string
+		// `runtime` is the runtime directory of the user, `backupSockets` the socket directory under backupDir
+		setup      func(t *testing.T, runtime, backupSockets string)
 		useRuntime bool
 	}{
 		{
-			"OK_RUNTIME", func(t *testing.T, runtime string) {
-				t.Helper()
-				if err := os.Mkdir(runtime, 0700); err != nil {
-					t.Fatalf("Failed to create directory: %s", err.Error())
-				}
-			}, true,
+			"OK_NO_RUNTIME", func(*testing.T, string, string) {}, false,
 		},
 		{
-			"OK_RUNTIME_EXISTS", func(t *testing.T, runtime string) {
+			"OK_NO_RUNTIME_SOCKETS_EXIST", func(t *testing.T, _, backupSockets string) {
 				t.Helper()
-				if err := os.MkdirAll(filepath.Join(runtime, "data-gateway"), 0700); err != nil {
-					t.Fatalf("Failed to create directory: %s", err.Error())
-				}
-				if err := os.Chmod(runtime, 0700); err != nil {
-					t.Fatalf("Failed to change permissions: %s", err.Error())
-				}
-			}, true,
-		},
-		{
-			"OK_NO_RUNTIME", func(*testing.T, string) {}, false,
-		},
-		{
-			// Others can write to it, so it was not created by systemd-logind
-			"OK_RUNTIME_NOT_PRIVATE", func(t *testing.T, runtime string) {
-				t.Helper()
-				if err := os.Mkdir(runtime, 0700); err != nil {
-					t.Fatalf("Failed to create directory: %s", err.Error())
-				}
-				if err := os.Chmod(runtime, 0777); err != nil { // #nosec G302
-					t.Fatalf("Failed to change permissions: %s", err.Error())
-				}
+				mkdirPerm(t, backupSockets, 0700)
 			}, false,
 		},
 		{
-			"OK_RUNTIME_SYMLINK", func(t *testing.T, runtime string) {
+			// User's own directory with wrong permissions should be fixed
+			"OK_NO_RUNTIME_WRONG_PERMISSIONS", func(t *testing.T, _, backupSockets string) {
 				t.Helper()
-				target := t.TempDir()
-				if err := os.Chmod(target, 0700); err != nil {
-					t.Fatalf("Failed to change permissions: %s", err.Error())
-				}
+				mkdirPerm(t, backupSockets, 0777)
+			}, false,
+		},
+		{
+			"OK_RUNTIME", func(t *testing.T, runtime, _ string) {
+				t.Helper()
+				mkdirPerm(t, runtime, 0700)
+			}, true,
+		},
+		{
+			"OK_RUNTIME_SOCKETS_EXIST", func(t *testing.T, runtime, _ string) {
+				t.Helper()
+				mkdirPerm(t, runtime, 0700)
+				mkdirPerm(t, filepath.Join(runtime, "data-gateway"), 0700)
+			}, true,
+		},
+		{
+			"OK_RUNTIME_WRONG_PERMISSIONS", func(t *testing.T, runtime, _ string) {
+				t.Helper()
+				mkdirPerm(t, runtime, 0700)
+				mkdirPerm(t, filepath.Join(runtime, "data-gateway"), 0777)
+			}, true,
+		},
+		{
+			// Others can write to it, so it was not created by systemd-logind
+			"OK_RUNTIME_NOT_PRIVATE", func(t *testing.T, runtime, _ string) {
+				t.Helper()
+				mkdirPerm(t, runtime, 0777)
+			}, false,
+		},
+		{
+			"OK_RUNTIME_SYMLINK", func(t *testing.T, runtime, _ string) {
+				t.Helper()
+				target := shortTempDir(t)
 				if err := os.Symlink(target, runtime); err != nil {
 					t.Fatalf("Failed to create symlink: %s", err.Error())
 				}
 			}, false,
 		},
 		{
-			"OK_RUNTIME_FILE", func(t *testing.T, runtime string) {
+			"OK_RUNTIME_FILE", func(t *testing.T, runtime, _ string) {
 				t.Helper()
 				if err := os.WriteFile(runtime, nil, 0600); err != nil {
 					t.Fatalf("Failed to create file: %s", err.Error())
@@ -172,8 +188,8 @@ func TestDir_RuntimeDir(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.testname, func(t *testing.T) {
-			backupSockets := setBackupDir(t)
-			tt.setup(t, userRuntime())
+			backupSockets := setSocketDirs(t)
+			tt.setup(t, userRuntime(), backupSockets)
 
 			expectedDir := backupSockets
 			if tt.useRuntime {
@@ -201,7 +217,7 @@ func TestDir_RuntimeDir(t *testing.T) {
 
 // Another user creating the directory under backupDir should not matter if the runtime directory is used
 func TestDir_RuntimeDirIgnoresBackupDir(t *testing.T) {
-	backupSockets := setBackupDir(t)
+	backupSockets := setSocketDirs(t)
 	if err := os.WriteFile(backupSockets, nil, 0600); err != nil { // Fallback would fail
 		t.Fatalf("Failed to create file: %s", err.Error())
 	}
@@ -219,60 +235,6 @@ func TestDir_RuntimeDirIgnoresBackupDir(t *testing.T) {
 		t.Fatalf("Send() returned unexpected error: %s", err.Error())
 	}
 	receive(t, ch)
-}
-
-func TestDir(t *testing.T) {
-	var tests = []struct {
-		testname string
-		setup    func(t *testing.T, dir string)
-	}{
-		{
-			"OK_NEW", func(*testing.T, string) {},
-		},
-		{
-			"OK_EXISTS", func(t *testing.T, dir string) {
-				t.Helper()
-				if err := os.Mkdir(dir, 0700); err != nil {
-					t.Fatalf("Failed to create directory: %s", err.Error())
-				}
-			},
-		},
-		{
-			// User's own directory with wrong permissions should be fixed
-			"OK_WRONG_PERMISSIONS", func(t *testing.T, dir string) {
-				t.Helper()
-				if err := os.Mkdir(dir, 0700); err != nil {
-					t.Fatalf("Failed to create directory: %s", err.Error())
-				}
-				if err := os.Chmod(dir, 0777); err != nil { // #nosec G302
-					t.Fatalf("Failed to change permissions: %s", err.Error())
-				}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.testname, func(t *testing.T) {
-			expectedDir := setBackupDir(t)
-			tt.setup(t, expectedDir)
-
-			dir, err := Dir()
-			if err != nil {
-				t.Fatalf("Function returned unexpected error: %s", err.Error())
-			}
-			if dir != expectedDir {
-				t.Errorf("Incorrect directory. Expected=%s, received=%s", expectedDir, dir)
-			}
-
-			info, err := os.Lstat(dir)
-			if err != nil {
-				t.Fatalf("Failed to inspect directory: %s", err.Error())
-			}
-			if !info.IsDir() || info.Mode().Perm() != 0700 {
-				t.Errorf("%s should be a directory with permissions 0700, received mode %v", dir, info.Mode())
-			}
-		})
-	}
 }
 
 func TestDir_Error(t *testing.T) {
@@ -300,7 +262,7 @@ func TestDir_Error(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.testname, func(t *testing.T) {
-			tt.setup(t, setBackupDir(t))
+			tt.setup(t, setSocketDirs(t))
 
 			if _, err := Dir(); err == nil {
 				t.Error("Function should have returned an error")
@@ -316,7 +278,7 @@ func TestDir_Error(t *testing.T) {
 }
 
 func TestSend(t *testing.T) {
-	dir := setBackupDir(t)
+	dir := setSocketDirs(t)
 	if _, err := Dir(); err != nil {
 		t.Fatalf("Failed to create socket directory: %s", err.Error())
 	}
@@ -378,7 +340,7 @@ func TestSend(t *testing.T) {
 }
 
 func TestSend_NoSockets(t *testing.T) {
-	setBackupDir(t)
+	setSocketDirs(t)
 
 	if err := Send(Request{Bucket: "bucket", Objects: []string{"file"}}); err != nil {
 		t.Errorf("Function returned unexpected error: %s", err.Error())
@@ -386,7 +348,7 @@ func TestSend_NoSockets(t *testing.T) {
 }
 
 func TestSendAndListen(t *testing.T) {
-	setBackupDir(t)
+	setSocketDirs(t)
 	ch, _ := listenTest(t)
 
 	req := Request{Bucket: "bucket", Objects: []string{"a.c4gh", "dir/b.c4gh"}}
@@ -425,7 +387,7 @@ func TestListen_Requests(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.testname, func(t *testing.T) {
-			dir := setBackupDir(t)
+			dir := setSocketDirs(t)
 			ch, stop := listenTest(t)
 
 			conn, err := net.Dial("unix", socketPath(dir, os.Getpid()))
@@ -457,7 +419,7 @@ func TestListen_Requests(t *testing.T) {
 
 // A client that connects and sends nothing must not keep stop() waiting
 func TestListen_ReadTimeout(t *testing.T) {
-	dir := setBackupDir(t)
+	dir := setSocketDirs(t)
 	ch, stop := listenTest(t)
 
 	start := time.Now() // Before connecting, so the read deadline of the silent client is set after this
@@ -550,7 +512,7 @@ func TestAccept_Errors(t *testing.T) {
 }
 
 func TestListen_Stop(t *testing.T) {
-	dir := setBackupDir(t)
+	dir := setSocketDirs(t)
 	_, stop := listenTest(t)
 
 	sockPath := socketPath(dir, os.Getpid())
@@ -568,7 +530,7 @@ func TestListen_Stop(t *testing.T) {
 }
 
 func TestListen_Leftover(t *testing.T) {
-	dir := setBackupDir(t)
+	dir := setSocketDirs(t)
 	if _, err := Dir(); err != nil {
 		t.Fatalf("Failed to create socket directory: %s", err.Error())
 	}
@@ -587,7 +549,7 @@ func TestListen_Leftover(t *testing.T) {
 
 // stop() should not return while a request is still being handled
 func TestListen_StopWaitsForHandlers(t *testing.T) {
-	setBackupDir(t)
+	setSocketDirs(t)
 
 	started := make(chan struct{})
 	var finished atomic.Bool
@@ -620,7 +582,7 @@ func TestListen_StopWaitsForHandlers(t *testing.T) {
 // A socket that cannot be written to should be reported, but should neither be removed
 // nor prevent the other filesystems from being notified
 func TestSend_SocketError(t *testing.T) {
-	dir := setBackupDir(t)
+	dir := setSocketDirs(t)
 	ch, _ := listenTest(t)
 
 	// Socket of another filesystem that cannot be connected to (permission denied)

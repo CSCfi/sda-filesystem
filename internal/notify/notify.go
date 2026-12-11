@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -26,6 +27,9 @@ const maxRequestSize = 16 << 20
 
 // backupDir is used for the socket directory if the user has no runtime directory
 var backupDir = "/tmp"
+
+// runtimeBase contains the runtime directories of the users, which systemd-logind creates at login
+var runtimeBase = "/run/user"
 
 const readTimeout = 5 * time.Second
 const sendTimeout = 5 * time.Second
@@ -58,14 +62,7 @@ func Dir() (string, error) {
 
 // userRuntimeDir returns the runtime directory of the current user if it exists and is private to the user.
 func userRuntimeDir() (string, bool) {
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		return "", false
-	}
-	dir = filepath.Clean(dir)
-	if !filepath.IsAbs(dir) {
-		dir = fmt.Sprintf("/run/user/%d", os.Getuid())
-	}
+	dir := filepath.Join(runtimeBase, strconv.Itoa(os.Getuid()))
 
 	if info, err := ownedDir(dir); err != nil || info.Mode().Perm()&0077 != 0 {
 		logs.Debugf("Not using %s for update sockets since it is not a directory private to the current user", dir)
