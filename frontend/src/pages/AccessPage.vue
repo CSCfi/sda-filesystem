@@ -93,7 +93,12 @@ EventsOn("updateProjectProgress", (name: string, repository: string, progress: n
 
 EventsOn("fuseReady", () => {pageIdx.value = 4; updating.value = false;});
 
-EventsOn("update", () => update());
+// Signals received during an update are ignored, as in the CLI
+EventsOn("update", () => {
+  if (!updating.value) {
+    update();
+  }
+});
 
 EventsOn("virusFound", () => {virusFound.value = true;});
 

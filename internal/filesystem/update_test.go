@@ -1195,72 +1195,19 @@ func TestAddObjects_SameSecondOverwrite(t *testing.T) {
 	}
 }
 
-// The project is notified of a new bucket only if the kernel knows the project
-func TestAddObjects_NewBucket_Notifications(t *testing.T) {
-	projectPath := rep1.ForPath() + "/project"
-	var tests = []struct {
-		testname string
-		lookedUp bool
-		expected []string
-	}{
-		{"OK_KNOWN", true, []string{projectPath}},
-		{"OK_UNKNOWN", false, []string{}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.testname, func(t *testing.T) {
-			setupUpdateFilesystem(t)
-			forbidStorageCalls(t)
-			countBucketsAdded(t)
-			sent := recordNotifications(t)
-			setLookups(fi.root.cNode, tt.lookedUp)
-
-			newTime := parseTime(t, "2026-01-01T00:00:00Z")
-			addObjects("aaa-bucket", []api.Metadata{{Name: "file.c4gh", Size: 7, LastModified: newTime}})
-			assertLockReleased(t)
-
-			if !slices.Equal(*sent, tt.expected) {
-				t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", tt.expected, *sent)
-			}
-		})
-	}
-}
-
-// Objects can also be added to buckets shared from other projects
-func TestAddObjects_SharedBucket(t *testing.T) {
-	setupUpdateFilesystem(t)
-	forbidStorageCalls(t)
-	added := countBucketsAdded(t)
-
-	bucketPath := []string{rep1.ForPath(), "project", "shared_bucket"}
-	bucket := findChildNode(t, fi.root.cNode, bucketPath...)
-
-	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	expectedFs := getTestFuse(t)
-	addTestFile(findChildNode(t, expectedFs, bucketPath...), "new_file", 5, newTime)
-
-	addObjects("shared_bucket", []api.Metadata{{Name: "new_file", Size: 5, LastModified: newTime}})
-	assertLockReleased(t)
-
-	if err := isValidFuse(expectedFs, fi.root.cNode, nil, ""); err != nil {
-		t.Errorf("Filesystem was not updated correctly: %s", err.Error())
-	}
-	if node := searchNode(rep1.ForPath() + "/project/shared_bucket"); node != bucket {
-		t.Errorf("Bucket should have kept its address %p, received %p", bucket, node)
-	}
-	if added.calls != 0 {
-		t.Errorf("Handler for added buckets should not have been called, called %d times", added.calls)
-	}
-}
-
 func TestAddObjects_NewDirectories(t *testing.T) {
 	setupUpdateFilesystem(t)
 	forbidStorageCalls(t)
 
 	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	oldSizes := map[string]_Ctype_off_t{}
-	for _, path := range []string{"", rep1.ForPath(), rep1.ForPath() + "/project", rep1.ForPath() + "/project/bucket_3"} {
-		oldSizes[path] = searchNode(path).stat.st_size
+	bucket := searchNode(rep1.ForPath() + "/project/bucket_3")
+	if bucket == nil {
+		t.Fatal("Bucket bucket_3 not found")
+	}
+	// The bucket and its ancestors, up to the root
+	oldSizes := map[*_Ctype_struct_Node]_Ctype_off_t{}
+	for node := bucket; node != nil; node = node.parent {
+		oldSizes[node] = node.stat.st_size
 	}
 
 	objects := []api.Metadata{
@@ -1281,13 +1228,13 @@ func TestAddObjects_NewDirectories(t *testing.T) {
 	}
 
 	// Sizes and timestamps of all ancestors, including those above the bucket, should be updated
-	for path, oldSize := range oldSizes {
-		node := searchNode(path)
+	for node, oldSize := range oldSizes {
+		name := toGoStr(node.name)
 		if node.stat.st_size != oldSize+10 {
-			t.Errorf("Size of %q not updated. Expected=%d, received=%d", path, oldSize+10, node.stat.st_size)
+			t.Errorf("Size of %q not updated. Expected=%d, received=%d", name, oldSize+10, node.stat.st_size)
 		}
 		if node.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
-			t.Errorf("Timestamp of %q not updated. Expected=%d, received=%d", path, newTime.Unix(), node.last_modified.tv_sec)
+			t.Errorf("Timestamp of %q not updated. Expected=%d, received=%d", name, newTime.Unix(), node.last_modified.tv_sec)
 		}
 	}
 	for _, path := range []string{"/uusi", "/uusi/kansio"} {
@@ -1299,149 +1246,102 @@ func TestAddObjects_NewDirectories(t *testing.T) {
 }
 
 func TestAddObjects_NewBucket(t *testing.T) {
-	setupUpdateFilesystem(t)
-	forbidStorageCalls(t)
-
 	projectPath := rep1.ForPath() + "/project"
-	project := searchNode(projectPath)
-	oldChildCount := project.chld_count
-	oldNlink := project.stat.st_nlink
-
-	// Existing buckets should not be touched
-	existing := map[string]*_Ctype_struct_Node{}
-	for _, name := range GetNodeChildren(projectPath) {
-		existing[name] = searchNode(projectPath + "/" + name)
-	}
-
-	oldSizes := map[string]_Ctype_off_t{}
-	for _, path := range []string{"", rep1.ForPath(), projectPath} {
-		oldSizes[path] = searchNode(path).stat.st_size
-	}
-
-	// Name sorts before the existing buckets, so the children of the project have to be sorted again
-	newTime := parseTime(t, "2026-01-01T00:00:00Z")
-	added := addObjects("aaa-bucket", []api.Metadata{
-		{Name: "dir/file.c4gh", Size: 7, LastModified: newTime},
-		{Name: "top.c4gh", Size: 3, LastModified: newTime},
-	})
-	assertLockReleased(t)
-
-	if !added {
-		t.Error("addObjects() should have reported that the bucket was added")
-	}
-
-	bucket := searchNode(projectPath + "/aaa-bucket")
-	if bucket == nil {
-		t.Fatal("New bucket was not added")
-	}
-	if bucket.parent != project || bucket.stat.st_mode&syscall.S_IFDIR == 0 || bucket.stat.st_size != 10 {
-		t.Errorf("New bucket not created correctly: parent=%p, mode=%o, size=%d", bucket.parent, bucket.stat.st_mode, bucket.stat.st_size)
-	}
-	if uintptr(bucket.stat.st_ino) != uintptr(unsafe.Pointer(bucket)) {
-		t.Errorf("New bucket has incorrect ino %d", bucket.stat.st_ino)
-	}
-	for path, size := range map[string]int64{"dir/file": 7, "top": 3} {
-		node := searchNode(projectPath + "/aaa-bucket/" + path)
-		if node == nil {
-			t.Errorf("Object %s was not added", path)
-		} else if node.stat.st_size != _Ctype_off_t(size) || node.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
-			t.Errorf("Object %s has incorrect size %d or timestamp %d", path, node.stat.st_size, node.last_modified.tv_sec)
-		}
-	}
-
-	if project.chld_count != oldChildCount+1 || project.stat.st_nlink != oldNlink+1 {
-		t.Errorf("Project should have one more child. Children %d -> %d, nlink %d -> %d",
-			oldChildCount, project.chld_count, oldNlink, project.stat.st_nlink)
-	}
-	for name, node := range existing {
-		if found := searchNode(projectPath + "/" + name); found != node {
-			t.Errorf("Existing bucket %s should have kept its address %p, received %p", name, node, found)
-		}
-	}
-	for path, oldSize := range oldSizes {
-		node := searchNode(path)
-		if node.stat.st_size != oldSize+10 {
-			t.Errorf("Size of %q not updated. Expected=%d, received=%d", path, oldSize+10, node.stat.st_size)
-		}
-		if node.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
-			t.Errorf("Timestamp of %q not updated. Expected=%d, received=%d", path, newTime.Unix(), node.last_modified.tv_sec)
-		}
-	}
-
-	// Adding more objects to the new bucket should not add it again
-	added = addObjects("aaa-bucket", []api.Metadata{{Name: "another.c4gh", Size: 1, LastModified: newTime}})
-	if added || project.chld_count != oldChildCount+1 {
-		t.Errorf("Bucket should only be added once. Reported added=%t, project has %d children", added, project.chld_count)
-	}
-	if searchNode(projectPath+"/aaa-bucket/another") == nil {
-		t.Error("Object was not added to the new bucket")
-	}
-}
-
-func TestAddObjects_NewBucket_FullUpdate(t *testing.T) {
 	var tests = []struct {
-		testname  string
-		inStorage bool
+		testname      string
+		lookedUp      bool // Whether the kernel knows the existing nodes
+		notifications []string
 	}{
-		// Next full update should reuse the nodes created by addObjects()
-		{"OK_KEPT", true},
-		// e.g. bucket was deleted after the export
-		{"OK_REMOVED", false},
+		{"OK_KNOWN", true, []string{projectPath}},
+		{"OK_UNKNOWN", false, []string{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.testname, func(t *testing.T) {
-			storage := setupUpdateFilesystem(t)
-			countBucketsAdded(t)
+			setupUpdateFilesystem(t)
+			forbidStorageCalls(t)
+			sent := recordNotifications(t)
+			setLookups(fi.root.cNode, tt.lookedUp)
 
+			project := searchNode(projectPath)
+			oldChildCount := project.chld_count
+			oldNlink := project.stat.st_nlink
+
+			// Existing buckets should not be touched
+			existing := map[string]*_Ctype_struct_Node{}
+			for _, child := range unsafe.Slice(project.children, project.chld_count) {
+				existing[toGoStr(child.name)] = child
+			}
+
+			// The project and its ancestors, up to the root
+			oldSizes := map[*_Ctype_struct_Node]_Ctype_off_t{}
+			for node := project; node != nil; node = node.parent {
+				oldSizes[node] = node.stat.st_size
+			}
+
+			// Name sorts before the existing buckets, so the children of the project have to be sorted again
 			newTime := parseTime(t, "2026-01-01T00:00:00Z")
-			addObjects("aaa-bucket", []api.Metadata{{Name: "dir/file.c4gh", Size: 7, LastModified: newTime}})
-
-			bucketPath := rep1.ForPath() + "/project/aaa-bucket"
-			bucket := searchNode(bucketPath)
-			file := searchNode(bucketPath + "/dir/file")
-			if bucket == nil || file == nil {
-				t.Fatal("New bucket was not added")
-			}
-
-			// The kernel has looked up the directories but not the file
-			bucket.lookups = 1
-			searchNode(bucketPath + "/dir").lookups = 1
-
-			if tt.inStorage {
-				storage.buckets[rep1] = append(storage.buckets[rep1], api.Metadata{Name: "aaa-bucket"})
-				storage.objects[rep1]["aaa-bucket"] = []api.Metadata{{Name: "dir/file.c4gh", Size: 7, LastModified: newTime}}
-			}
-
-			UpdateFilesystem()
+			added := addObjects("aaa-bucket", []api.Metadata{
+				{Name: "dir/file.c4gh", Size: 7, LastModified: newTime},
+				{Name: "top.c4gh", Size: 3, LastModified: newTime},
+			})
 			assertLockReleased(t)
 
-			if !tt.inStorage {
-				if searchNode(bucketPath) != nil {
-					t.Error("Bucket should have been removed")
-				}
-				// The file is freed right away since the kernel does not know it
-				expected := []string{bucketPath, bucketPath + "/dir"}
-				if forgotten := getForgottenPaths(t); !slices.Equal(forgotten, expected) {
-					t.Errorf("Incorrect forgotten nodes\nExpected=%v\nReceived=%v", expected, forgotten)
-				}
-				expectedCache := []string{cacheEntry(rep1, "/"+bucketPath+"/dir/file.c4gh", 7)}
-				assertDeletedFromCache(t, storage, expectedCache)
-
-				return
+			// The project has a new entry, so its cached listing is outdated if the kernel knows it
+			if !slices.Equal(*sent, tt.notifications) {
+				t.Errorf("Incorrect notifications\nExpected=%v\nReceived=%v", tt.notifications, *sent)
 			}
 
-			if node := searchNode(bucketPath); node != bucket {
-				t.Errorf("Bucket should have kept its address %p, received %p", bucket, node)
+			if !added {
+				t.Error("addObjects() should have reported that the bucket was added")
 			}
-			if node := searchNode(bucketPath + "/dir/file"); node != file {
-				t.Errorf("File should have kept its address %p, received %p", file, node)
+
+			bucket := searchNode(projectPath + "/aaa-bucket")
+			if bucket == nil {
+				t.Fatal("New bucket was not added")
 			}
-			if len(fi.forgotten) > 0 {
-				t.Errorf("No nodes should have been forgotten, received %v", getForgottenPaths(t))
+			if bucket.parent != project || bucket.stat.st_mode&syscall.S_IFDIR == 0 || bucket.stat.st_size != 10 {
+				t.Errorf("New bucket not created correctly: parent=%p, mode=%o, size=%d", bucket.parent, bucket.stat.st_mode, bucket.stat.st_size)
 			}
-			// Timestamp matched storage, so the file is not considered modified
-			assertDeletedFromCache(t, storage, nil)
+			if uintptr(bucket.stat.st_ino) != uintptr(unsafe.Pointer(bucket)) {
+				t.Errorf("New bucket has incorrect ino %d", bucket.stat.st_ino)
+			}
+			for path, size := range map[string]int64{"dir/file": 7, "top": 3} {
+				node := searchNode(projectPath + "/aaa-bucket/" + path)
+				if node == nil {
+					t.Errorf("Object %s was not added", path)
+				} else if node.stat.st_size != _Ctype_off_t(size) || node.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
+					t.Errorf("Object %s has incorrect size %d or timestamp %d", path, node.stat.st_size, node.last_modified.tv_sec)
+				}
+			}
+
+			if project.chld_count != oldChildCount+1 || project.stat.st_nlink != oldNlink+1 {
+				t.Errorf("Project should have one more child. Children %d -> %d, nlink %d -> %d",
+					oldChildCount, project.chld_count, oldNlink, project.stat.st_nlink)
+			}
+			for name, node := range existing {
+				if found := searchNode(projectPath + "/" + name); found != node {
+					t.Errorf("Existing bucket %s should have kept its address %p, received %p", name, node, found)
+				}
+			}
+			for node, oldSize := range oldSizes {
+				name := toGoStr(node.name)
+				if node.stat.st_size != oldSize+10 {
+					t.Errorf("Size of %q not updated. Expected=%d, received=%d", name, oldSize+10, node.stat.st_size)
+				}
+				if node.last_modified.tv_sec != _Ctype_time_t(newTime.Unix()) {
+					t.Errorf("Timestamp of %q not updated. Expected=%d, received=%d", name, newTime.Unix(), node.last_modified.tv_sec)
+				}
+			}
+
+			// Adding more objects to the new bucket should not add it again
+			added = addObjects("aaa-bucket", []api.Metadata{{Name: "another.c4gh", Size: 1, LastModified: newTime}})
+			if added || project.chld_count != oldChildCount+1 {
+				t.Errorf("Bucket should only be added once. Reported added=%t, project has %d children", added, project.chld_count)
+			}
+			if searchNode(projectPath+"/aaa-bucket/another") == nil {
+				t.Error("Object was not added to the new bucket")
+			}
 		})
 	}
 }

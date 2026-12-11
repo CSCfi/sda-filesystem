@@ -43,7 +43,7 @@ func reportBuckets() {
 // The function does not update the filesystem again if it receives a signal while
 // an update is already in progress. In the GUI version, the `notify` channel is used
 // to trigger the update process instead of calling UpdateFilesystem() directly.
-// `notify` should be buffered so that signals are not lost while the GUI is busy.
+// Signals are dropped if `notify` cannot receive them right away, so that no updates are left pending.
 // The function returns once the filesystem is unmounted, and then closes `notify` if it is not nil.
 func WaitForUpdate(notify chan<- struct{}) {
 	if notify != nil {
@@ -74,7 +74,7 @@ func WaitForUpdate(notify chan<- struct{}) {
 }
 
 // handleUpdateSignals either sends a value to `notify`, or calls `update` if `notify` is nil, for each signal received from `s`.
-// If `notify` already contains a value, the signal is ignored since the GUI has not yet started the previous update.
+// If `notify` cannot receive the value right away, the signal is ignored since the GUI is still handling the previous one.
 // The function returns once `s` is closed (WaitForUpdate() does this after StopMountedWork()), or a signal is received after
 // the filesystem has been unmounted, and a possible update in progress has finished.
 func handleUpdateSignals(s <-chan os.Signal, notify chan<- struct{}, update func()) {
@@ -192,18 +192,18 @@ func getExportedObjects(bucket string, objects []string) ([]api.Metadata, error)
 	}
 
 	// Exported objects usually share a prefix, so only that part of the bucket needs to be listed
-	all, err := api.GetObjects(api.SDConnect, bucket, projectPath+"/"+bucket, "", commonPrefix(objects))
+	storageObjects, err := api.GetObjects(api.SDConnect, bucket, projectPath+"/"+bucket, "", commonPrefix(objects))
 	if err != nil {
 		return nil, err
 	}
 
 	meta := make([]api.Metadata, 0, len(objects))
 	for _, obj := range objects {
-		idx, found := slices.BinarySearchFunc(all, obj, func(m api.Metadata, name string) int {
-			return strings.Compare(m.Name, name)
+		idx, found := slices.BinarySearchFunc(storageObjects, obj, func(meta api.Metadata, name string) int {
+			return strings.Compare(meta.Name, name)
 		})
 		if found {
-			meta = append(meta, all[idx])
+			meta = append(meta, storageObjects[idx])
 		}
 	}
 

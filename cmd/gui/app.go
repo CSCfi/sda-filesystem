@@ -229,7 +229,8 @@ func (a *App) InitFuse() {
 			<-wait // Wait for fuse to be ready
 			a.mounted.Store(true)
 
-			var notify = make(chan struct{}, 1)
+			// Unbuffered, so that signals received while the previous one is being delivered are dropped
+			var notify = make(chan struct{})
 			go filesystem.WaitForUpdate(notify)
 			go func() {
 				for range notify { // Closed by WaitForUpdate() at unmount
