@@ -356,7 +356,7 @@ function reset() {
 
     <div v-show="pageIdx == 0" id="no-export-page">
       <h2>Export is not possible</h2>
-      <p>You need to have project manager rights to export files.</p>
+      <p>You need to have project manager or vice project manager rights to export files.</p>
     </div>
     <div v-show="pageIdx == 1">
       <h2>Export files to SD Connect</h2>
