@@ -7,8 +7,14 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-15
+
 ### Changed
 
+- after the end of each update, the kernel gets notified of the nodes that have changed or have been deleted
+- the filesystem memory in C is not setup until the init operation, ensuring that C memory does not need to be freed if the program interrupts before the filesystem has been mounted
+- the Go code in the `filesystem` package has been reorganized into several different files to better reflect the role of each section
+- an object's ETag is what is primarily used to check if an object has changed in the S3 storage
 - (users) update logs and text in UI to include vice project manager (#92)
 - (users) if listing buckets or objects produces an error when updating filesystem, keep the old metadata unless the error indicates definitively that the data is no longer accessible to the user
 - (users) filesystem can be updated even when files are in use. In GUI, the user is asked to confirm if they are sure they want to update in such cases.
@@ -22,6 +28,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 
 ### Fixed
 
+- delete whitelisted keys even if fuse was not unmounted by `filesystem.UnmountFilesystem()`
 - (users) the error toast in GUI now shows the proper error message under the title
 - fetch default mount point before user can proceed to AccessPage
 - data races that occurred when GUI reloaded in dev mode
@@ -29,6 +36,8 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 
 ### Added
 
+- (users) exported objects get added to the filesystem automatically (#87)
+- information about object exports is sent in batches via a unix socket to the filesystem (#87)
 - CI job `test-asan` which helps detect memory bugs in C
 
 ### Removed
@@ -665,7 +674,8 @@ for checking case insensitivity
 - github action for golangci-lint
 - github action for releasing to linux and darwin system
 
-[Unreleased]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.9.0...HEAD
+[Unreleased]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.12.0...HEAD
+[2026.12.0]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.9.0...2026.12.0
 [2026.9.0]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.6.1...2026.9.0
 [2026.6.1]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.6.0...2026.6.1
 [2026.6.0]: https://gitlab.ci.csc.fi/sds-dev/sd-desktop/sda-filesystem/compare/2026.5.2...2026.6.0
