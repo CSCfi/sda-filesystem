@@ -649,6 +649,7 @@ func TestGetObjects(t *testing.T) {
    <Contents>
       <Key>object456</Key>
       <LastModified>2009-10-12T17:50:30.000Z</LastModified>
+      <ETag>"9b2cf535f27731c974343645a3985328"</ETag>
       <Size>63965</Size>
    </Contents>
    <Contents>
@@ -674,7 +675,7 @@ func TestGetObjects(t *testing.T) {
 	time1, _ := time.Parse(time.RFC3339, "2009-10-12T17:50:30.000Z")
 	time2, _ := time.Parse(time.RFC3339, "2024-06-23T10:55:00.000Z")
 	expectedObjects := []Metadata{
-		{Name: "object456", Size: 63965, LastModified: &time1},
+		{Name: "object456", Size: 63965, LastModified: &time1, ETag: `"9b2cf535f27731c974343645a3985328"`},
 		{Name: "object0890", Size: 67, LastModified: &time2},
 	}
 	t.Cleanup(func() { srv.Close() })

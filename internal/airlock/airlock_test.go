@@ -16,6 +16,7 @@ import (
 
 	"sda-filesystem/internal/api"
 	"sda-filesystem/internal/logs"
+	"sda-filesystem/internal/notify"
 	"sda-filesystem/test"
 
 	"github.com/neicnordic/crypt4gh/keys"
@@ -26,6 +27,8 @@ var errExpected = errors.New("expected error for test")
 
 func TestMain(m *testing.M) {
 	logs.SetSignal(func(string, []string) {})
+	// Tests must not create the real socket directory
+	notify.Send = func(notify.Request) error { return nil }
 	os.Exit(m.Run())
 }
 
@@ -969,14 +972,14 @@ func TestUpload_Error(t *testing.T) {
 
 			errs := make([]string, 0)
 			errc := make(chan error)
-			wait := make(chan any)
+			wait := make(chan struct{})
 
 			go func() {
 				for e := range errc {
 					errs = append(errs, e.Error())
 				}
 
-				wait <- nil
+				close(wait)
 			}()
 
 			logs.Error = func(err error) {
@@ -1029,6 +1032,96 @@ func TestUpload_Error(t *testing.T) {
 
 			if tt.uploadErr != nil && !reflect.DeepEqual(expectedLogs, errs) {
 				t.Errorf("Function logged incorrect errors\nExpected=%q\nReceived=%q", expectedLogs, errs)
+			}
+		})
+	}
+}
+
+func TestUpload_Notify(t *testing.T) {
+	var tests = []struct {
+		testname       string
+		failing        []string
+		skipped        []string // Interrupted since ctx was cancelled
+		expectedNotify []string // nil if notify.Send() should not be called
+	}{
+		{"OK_ALL", nil, nil, []string{"a.c4gh", "b.c4gh", "dir/c.c4gh"}},
+		{"OK_SOME_FAIL", []string{"b.c4gh"}, nil, []string{"a.c4gh", "dir/c.c4gh"}},
+		{"OK_SKIPPED", []string{"b.c4gh"}, []string{"dir/c.c4gh"}, []string{"a.c4gh"}},
+		{"OK_ALL_FAIL", []string{"a.c4gh", "b.c4gh", "dir/c.c4gh"}, nil, nil},
+	}
+
+	origGetPublicKey := api.GetPublicKey
+	origUploadObject := UploadObject
+	origNotify := notify.Send
+	origPublicKey := ai.publicKey
+	defer func() {
+		api.GetPublicKey = origGetPublicKey
+		UploadObject = origUploadObject
+		notify.Send = origNotify
+		ai.publicKey = origPublicKey
+	}()
+
+	api.GetPublicKey = func() ([32]byte, error) { return [32]byte{}, nil }
+
+	for _, tt := range tests {
+		t.Run(tt.testname, func(t *testing.T) {
+			// Failing uploads wait until the other uploads have started, since Upload() skips uploads
+			// that start after the context has been cancelled.
+			var started sync.WaitGroup
+			started.Add(3 - len(tt.failing))
+			UploadObject = func(ctx context.Context, _, object, _ string, _ map[string]string) error {
+				if slices.Contains(tt.failing, object) {
+					started.Wait()
+
+					return errExpected
+				}
+				started.Done()
+				if slices.Contains(tt.skipped, object) {
+					<-ctx.Done()
+
+					return ctx.Err()
+				}
+
+				return nil
+			}
+
+			var notified *notify.Request
+			notify.Send = func(req notify.Request) error {
+				notified = &req
+
+				return nil
+			}
+
+			set := UploadSet{
+				Bucket:  "bucket",
+				Files:   []string{"a", "b", "dir/c"},
+				Objects: []string{"a.c4gh", "b.c4gh", "dir/c.c4gh"},
+			}
+			err := Upload(set, nil)
+
+			if tt.failing == nil && err != nil {
+				t.Errorf("Function returned unexpected error: %s", err.Error())
+			} else if tt.failing != nil && err == nil {
+				t.Error("Function did not return error")
+			}
+
+			if tt.expectedNotify == nil {
+				if notified != nil {
+					t.Errorf("notify.Send() should not have been called, received %+v", *notified)
+				}
+
+				return
+			}
+			if notified == nil {
+				t.Fatal("notify.Send() was not called")
+			}
+			if notified.Bucket != "bucket" {
+				t.Errorf("Incorrect bucket in update request\nExpected=bucket\nReceived=%s", notified.Bucket)
+			}
+
+			names := slices.Sorted(slices.Values(notified.Objects))
+			if !slices.Equal(names, tt.expectedNotify) {
+				t.Errorf("Incorrect objects in update request\nExpected=%v\nReceived=%v", tt.expectedNotify, names)
 			}
 		})
 	}

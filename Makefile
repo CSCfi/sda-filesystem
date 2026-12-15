@@ -228,7 +228,8 @@ _follow_logs:
 		-e 'tell application "Terminal"' \
 			-e 'activate' \
 			-e 'tell application "System Events" to keystroke "t" using command down' \
-			-e 'do script "cd $(shell pwd); $(call docker_cmd,$(PROFILES),logs -f)" in front window' \
+			-e 'delay 0.5' \
+			-e 'do script "cd $(CURDIR); $(call docker_cmd,$(PROFILES),logs -f)" in selected tab of front window' \
 		-e 'end tell'; \
 	elif command -v gnome-terminal >/dev/null; then \
 		gnome-terminal --tab -- bash -c "$(call docker_cmd,$(PROFILES),logs -f); exec bash"; \

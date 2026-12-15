@@ -35,6 +35,7 @@ type App struct {
 	paniced     bool
 	fuseStarted atomic.Bool // Frontend may call InitFuse() again when reloaded in dev mode
 	mounted     atomic.Bool
+	fuseDone    chan struct{} // Closed once MountFilesystem() has returned, guarded by mountLock
 }
 
 // NewApp creates a new App application struct
@@ -46,7 +47,8 @@ func NewApp(ph *ProjectHandler, lh *LogHandler) *App {
 // so we can call the runtime methods
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	filesystem.SetSignalBridge(a.Panic)
+	filesystem.SetPanicBridge(a.Panic)
+	filesystem.SetBucketsBridge(a.emitBuckets)
 }
 
 func (a *App) beforeClose(_ context.Context) (prevent bool) {
@@ -62,10 +64,24 @@ func (a *App) Quit() {
 
 			return
 		}
+		a.waitForFuse()
 	}
 
 	a.preventQuit.Store(false)
 	wailsruntime.Quit(a.ctx)
+}
+
+// waitForFuse waits until MountFilesystem() has returned, so that the whitelisted keys
+// are deleted before the app exits
+func (a *App) waitForFuse() {
+	a.mountLock.Lock()
+	done := a.fuseDone
+	a.mountLock.Unlock()
+
+	if done == nil {
+		return
+	}
+	<-done
 }
 
 func (a *App) Panic() {
@@ -221,29 +237,34 @@ func (a *App) InitFuse() {
 		return
 	}
 
+	done := make(chan struct{})
+	a.mountLock.Lock()
+	a.fuseDone = done
+	a.mountLock.Unlock()
+
 	a.preventQuit.Store(true)
 	go func() {
-		var wait = make(chan any)
+		defer close(done) // Runs after MountFilesystem() has deleted the whitelisted keys
+
+		var wait = make(chan struct{})
 		go func() {
 			<-wait // Wait for fuse to be ready
 			a.mounted.Store(true)
 
-			var notify = make(chan any, 1)
-			go filesystem.WaitForUpdateSignal(notify)
+			// Unbuffered, so that signals received while the previous one is being delivered are dropped
+			var notify = make(chan struct{})
+			go filesystem.WaitForUpdate(notify)
 			go func() {
-				for {
-					<-notify
+				for range notify { // Closed by WaitForUpdate() at unmount
 					wailsruntime.EventsEmit(a.ctx, "update")
 				}
 			}()
 			go func() {
-				buckets := filesystem.GetNodeChildren(api.SDConnect.ForPath() + "/" + api.GetProjectName())
-				if len(buckets) > 0 {
-					wailsruntime.EventsEmit(a.ctx, "setBuckets", buckets)
-				}
+				filesystem.ReportBuckets() // Calls a.emitBuckets() unless already unmounted
 				wailsruntime.EventsEmit(a.ctx, "fuseReady")
 			}()
 		}()
+
 		ret := filesystem.MountFilesystem(a.getMountPoint(), a.ph.trackProjectProgress, wait)
 		if ret > 0 {
 			logs.Errorf("Exit status %d", ret)
@@ -307,14 +328,16 @@ func (a *App) UpdateFuse() {
 
 	a.ph.DeleteProjects()
 	filesystem.UpdateFilesystem()
+	time.Sleep(time.Second) // So that progressbar animation is detectable
+	wailsruntime.EventsEmit(a.ctx, "fuseReady")
+}
 
-	buckets := filesystem.GetNodeChildren(api.SDConnect.ForPath() + "/" + api.GetProjectName())
+// emitBuckets sends the user's SD Connect buckets in the filesystem to the export page.
+// Called by the filesystem through the buckets bridge, see filesystem.SetBucketsBridge().
+func (a *App) emitBuckets(buckets []string) {
 	if len(buckets) > 0 {
 		wailsruntime.EventsEmit(a.ctx, "setBuckets", buckets)
 	}
-
-	time.Sleep(time.Second) // So that progressbar animation is detectable
-	wailsruntime.EventsEmit(a.ctx, "fuseReady")
 }
 
 func (a *App) SelectFiles() ([]string, error) {

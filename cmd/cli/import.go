@@ -52,10 +52,10 @@ func importSetup(args []string) (int, error) {
 }
 
 func importHandler() (int, error) {
-	var wait = make(chan any)
+	var wait = make(chan struct{})
 	go func() {
 		<-wait // Wait for fuse to be ready
-		filesystem.WaitForUpdateSignal(nil)
+		filesystem.WaitForUpdate(nil)
 	}()
 
 	s := make(chan os.Signal, 1)

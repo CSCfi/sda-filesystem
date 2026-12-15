@@ -15,6 +15,7 @@ import (
 
 	"sda-filesystem/internal/api"
 	"sda-filesystem/internal/logs"
+	"sda-filesystem/internal/notify"
 
 	c4ghHeaders "github.com/neicnordic/crypt4gh/model/headers"
 	"github.com/neicnordic/crypt4gh/streaming"
@@ -81,7 +82,7 @@ func WalkDirs(selection, currentObjects []string, prefix string) (UploadSet, err
 	files := make([]string, 0, len(selection))
 	objects := make([]string, 0, len(selection))
 	filesChan := make(chan walkPacket)
-	wait := make(chan any)
+	wait := make(chan struct{})
 
 	go func() {
 		for pkt := range filesChan {
@@ -89,7 +90,7 @@ func WalkDirs(selection, currentObjects []string, prefix string) (UploadSet, err
 			objects = append(objects, pkt.object)
 		}
 
-		wait <- nil
+		close(wait)
 	}()
 
 	for i := range selection {
@@ -230,18 +231,27 @@ func Upload(set UploadSet, metadata map[string]string) error {
 		return fmt.Errorf("failed to get project public key: %w", err)
 	}
 
+	// Data Gateway filesystems mounted by the current user are informed about uploaded objects in batches
+	// during the export, so that files appear while a large export is still running.
+	batcher := notify.NewBatcher(set.Bucket)
+	defer batcher.Close()
+
 	g, ctx := errgroup.WithContext(context.Background())
 	g.SetLimit(numRoutines)
 	for i := range set.Objects {
 		filename := set.Files[i]
 		object := set.Objects[i]
 		g.Go(func() error {
-			err := UploadObject(ctx, filename, object, set.Bucket, metadata)
-			if err != nil {
+			if ctx.Err() != nil {
+				return nil // Another upload failed, no need to print the same context error over and over again
+			}
+			if err := UploadObject(ctx, filename, object, set.Bucket, metadata); err != nil {
 				logs.Error(err)
 
 				return errors.New("upload interrupted due to errors")
 			}
+
+			batcher.Add(object)
 
 			return nil
 		})
@@ -252,10 +262,6 @@ func Upload(set UploadSet, metadata map[string]string) error {
 
 // UploadObject uploads a file to SD Connect, and possibly to CESSNA
 var UploadObject = func(ctx context.Context, filename, object, bucket string, metadata map[string]string) error {
-	if err := ctx.Err(); err != nil {
-		return nil // We don't need to print out the same context error over and over again
-	}
-
 	file, encryptedFileSize, err := getFileDetails(filename)
 	if err != nil {
 		return fmt.Errorf("failed to get details for file %s: %w", filename, err)
