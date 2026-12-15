@@ -9,6 +9,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 
 ### Changed
 
+- (users) update logs and text in UI to include vice project manager (#92)
 - (users) if listing buckets or objects produces an error when updating filesystem, keep the old metadata unless the error indicates definitively that the data is no longer accessible to the user
 - (users) filesystem can be updated even when files are in use. In GUI, the user is asked to confirm if they are sure they want to update in such cases.
 - run unit tests twice in CI
