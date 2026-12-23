@@ -12,7 +12,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/neicnordic/crypt4gh v1.16.0
 	github.com/sirupsen/logrus v1.10.2
-	github.com/wailsapp/wails/v2 v2.17.2
+	github.com/wailsapp/wails/v2 v2.17.3
 	github.com/winfsp/cgofuse v1.6.0
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
